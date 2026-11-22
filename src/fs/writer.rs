@@ -4,13 +4,14 @@ use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, OwnedFd};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{FileType, Gid, Mode, OFlags, RenameFlags, Uid};
+use rustix::fs::{FileType, FlockOperation, Gid, Mode, OFlags, RenameFlags, Uid};
 use sha2::{Digest, Sha256};
 
 use super::dir::{BENEATH, Dir, check_name, join};
-use super::error::{FsError, FsOp, map_io};
+use super::error::{FsError, FsOp, FsUnsafeRule, map_io};
+use super::lock::DirLock;
 use super::ops::{FsOps, Stat};
-use super::recover::{DirLock, check_expect, read_back};
+use super::recover::{check_expect, fsync_dir, read_back, read_back_stat};
 
 /// Mode of a new file with [`ModeSpec::Preserve`] (U5).
 const NEW_FILE_MODE: u32 = 0o600;
@@ -29,9 +30,12 @@ pub(crate) const STAGE_SUFFIX: &[u8] = b".stage";
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModeSpec {
-    /// Keep the existing target's mode; a new file gets `0600` (U5), a new directory `0700`.
+    /// Keep the existing target's permission bits without its setuid and setgid bits
+    /// (review B-m2); a new file gets `0600` (U5), a new directory `0700`. The target is read
+    /// at [`stage`] and again under the commit's lock (review B-m3).
     Preserve,
-    /// Like [`ModeSpec::Preserve`], and keep the target's setuid and setgid bits too.
+    /// Like [`ModeSpec::Preserve`], and keep the target's setuid and setgid bits too: the
+    /// explicit request a privileged rewrite of a set-id file must make.
     PreserveIncludingSetId,
     /// Exactly these mode bits (masked to `0o7777`), applied with `fchmod` (umask-proof).
     Exact(u32),
@@ -186,9 +190,13 @@ impl TxId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageTag {
     /// `.<name>.ouro-<rand>.tmp`, unlinked on [`Staged::abort`], on a failed commit and on
-    /// `Drop`; strays older than one hour are removed by the next stage in that directory.
+    /// `Drop`. While its [`Staged`] lives the temp carries a shared `flock`; strays older than
+    /// one hour that nobody holds are removed by the next stage in that directory, under the
+    /// directory's lock (review B-m1). A live temp is never removed, however old.
     Random,
     /// `.<name>.ouro-<tx>.stage`, never removed automatically: the caller's journal owns it.
+    /// The directory is `fsync`ed before [`stage`] returns, so a journalled stage survives a
+    /// crash (review B-m4).
     Tx(TxId),
 }
 
@@ -207,32 +215,47 @@ pub struct Committed {
 
 /// A staged temp file waiting for [`Staged::commit`] or [`Staged::abort`].
 ///
-/// Dropping it unlinks a [`StageTag::Random`] temp (through `rustix` directly, outside the
-/// seam, because `Drop` has no `FsOps` handle); a [`StageTag::Tx`] stage stays for the journal.
+/// It keeps the temp's descriptor open: the commit checks that the name still points at that
+/// inode, re-applies a [`ModeSpec::Preserve`] / [`OwnerSpec::Preserve`] owner or mode that
+/// changed meanwhile, and takes the committed fingerprint from a descriptor, never from a
+/// second lookup by name. Dropping it unlinks a [`StageTag::Random`] temp (through `rustix`
+/// directly, outside the seam, because `Drop` has no `FsOps` handle); a [`StageTag::Tx`]
+/// stage stays for the journal.
 #[derive(Debug)]
 pub struct Staged {
     dir: Dir,
     name: CString,
     temp_name: CString,
+    temp_fd: OwnedFd,
     digest: [u8; 32],
     opts: WriteOpts,
+    /// `(uid, gid, mode)` of the regular target as [`stage`] saw it, for `Preserve`.
+    sampled: Option<(u32, u32, u32)>,
     random: bool,
     renamed: bool,
     done: bool,
 }
 
 impl Staged {
-    /// Phase 2, under the directory lock (a non-blocking `flock(LOCK_EX)` on a fresh descriptor
-    /// of the directory, retried per the directory's [`super::LockPolicy`], then
-    /// [`FsError::Lock`]; it serialises Ouro writers per directory, threads sharing one
-    /// [`Dir`] included): re-check
-    /// `expect` on the target with `fstatat(AT_SYMLINK_NOFOLLOW)` (a symlinked target is
-    /// refused), `renameat` (`RENAME_NOREPLACE` for [`Expect::Absent`]), `fsync` the directory
-    /// per [`Durability`], and read back when [`WriteOpts::read_back`].
+    /// Phase 2, under the directory's lock (a non-blocking `flock(LOCK_EX)` on the directory's
+    /// lock file, never on the directory itself (review B-M1), retried per the directory's
+    /// [`super::LockPolicy`], then [`FsError::Lock`]; it serialises Ouro writers per
+    /// directory, threads sharing one [`Dir`] included):
+    ///
+    /// 1. re-check `expect` on the target with `fstatat(AT_SYMLINK_NOFOLLOW)` (a symlinked
+    ///    target is refused);
+    /// 2. check that the temp name still points at the staged inode
+    ///    ([`FsUnsafeRule::TempReplaced`], [`FsError::NotFound`] naming the temp);
+    /// 3. with a `Preserve` owner or mode, re-read the target and re-apply them to the temp if
+    ///    they changed since [`stage`] (review B-m3);
+    /// 4. `renameat` (`RENAME_NOREPLACE` for [`Expect::Absent`]), `fsync` the directory per
+    ///    [`Durability`], read back when [`WriteOpts::read_back`].
     ///
     /// On failure before the rename a [`StageTag::Random`] temp is unlinked; a
-    /// [`StageTag::Tx`] stage is kept. A non-Ouro writer can still race between the re-check
-    /// and `renameat` (no kernel compare-and-rename); that window is documented, not gated.
+    /// [`StageTag::Tx`] stage is kept. A failure after the rename is
+    /// [`FsError::CommittedUnverified`] (review B-M2): the target holds the new bytes. A
+    /// non-Ouro writer can still race between the re-check and `renameat` (no kernel
+    /// compare-and-rename); that window is documented, not gated.
     pub fn commit<F: FsOps>(mut self, fs: &F, expect: &Expect) -> Result<Committed, FsError> {
         let result = self.commit_locked(fs, expect);
         if result.is_err() && !self.renamed && self.random {
@@ -244,15 +267,34 @@ impl Staged {
 
     fn commit_locked<F: FsOps>(&mut self, fs: &F, expect: &Expect) -> Result<Committed, FsError> {
         let target = join(&self.dir, &self.name);
+        let temp_path = join(&self.dir, &self.temp_name);
         let _lock = DirLock::acquire(fs, &self.dir)?;
-        check_expect(fs, &self.dir, &self.name, expect, FsOp::Rename)?;
+        let current = check_expect(fs, &self.dir, &self.name, expect, FsOp::Rename)?;
+        self.check_temp(fs, &temp_path)?;
+        if uses_preserve(&self.opts) {
+            let now = current.filter(is_regular);
+            if now.as_ref().map(ids) != self.sampled {
+                tracing::info!(path = %target.display(), "fs.commit.preserve_resampled");
+                apply_owner_mode(fs, &temp_path, &self.temp_fd, &self.opts, now.as_ref())?;
+                fs.fsync(self.temp_fd.as_fd())
+                    .map_err(|e| map_io(temp_path.clone(), FsOp::Fsync, e))?;
+            }
+        }
         let flags = if *expect == Expect::Absent {
             RenameFlags::NOREPLACE
         } else {
             RenameFlags::empty()
         };
         fs.renameat(self.dir.as_fd(), &self.temp_name, &self.name, flags)
-            .map_err(|e| map_io(target.clone(), FsOp::Rename, e))?;
+            .map_err(|e| {
+                // ENOENT: the temp (the source) is gone; anything else concerns the target.
+                let path = if e.kind() == std::io::ErrorKind::NotFound {
+                    temp_path.clone()
+                } else {
+                    target.clone()
+                };
+                map_io(path, FsOp::Rename, e)
+            })?;
         self.renamed = true;
         let durable = match self.opts.durability {
             Durability::File => true,
@@ -264,21 +306,53 @@ impl Staged {
                 }
             },
         };
-        if self.opts.read_back {
-            read_back(fs, &self.dir, &self.name, &self.digest)?;
+        let verified = if self.opts.read_back {
+            read_back_stat(fs, &self.dir, &self.name, &self.digest)
+        } else {
+            fs.fstat(self.temp_fd.as_fd())
+                .map_err(|e| map_io(target.clone(), FsOp::Stat, e))
+        };
+        match verified {
+            Ok(stat) => {
+                tracing::debug!(path = %target.display(), durable, "fs.commit");
+                Ok(Committed {
+                    fingerprint: fingerprint_with_digest(&stat, self.digest),
+                    durable,
+                })
+            }
+            Err(source) => {
+                tracing::error!(path = %target.display(), %source, "fs.commit.unverified");
+                Err(FsError::CommittedUnverified {
+                    path: target,
+                    durable,
+                    source: Box::new(source),
+                })
+            }
         }
-        let stat = fs
-            .fstatat_nofollow(self.dir.as_fd(), &self.name)
-            .map_err(|e| map_io(target.clone(), FsOp::Stat, e))?
+    }
+
+    /// The temp name must still point at the staged inode.
+    fn check_temp<F: FsOps>(&self, fs: &F, temp_path: &std::path::Path) -> Result<(), FsError> {
+        let named = fs
+            .fstatat_nofollow(self.dir.as_fd(), &self.temp_name)
+            .map_err(|e| map_io(temp_path.to_path_buf(), FsOp::Stat, e))?
             .ok_or_else(|| FsError::NotFound {
-                path: target.clone(),
-                op: FsOp::Stat,
+                path: temp_path.to_path_buf(),
+                op: FsOp::Rename,
             })?;
-        tracing::debug!(path = %target.display(), durable, "fs.commit");
-        Ok(Committed {
-            fingerprint: fingerprint_with_digest(&stat, self.digest),
-            durable,
-        })
+        let held = fs
+            .fstat(self.temp_fd.as_fd())
+            .map_err(|e| map_io(temp_path.to_path_buf(), FsOp::Stat, e))?;
+        if (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino) {
+            Ok(())
+        } else {
+            tracing::error!(path = %temp_path.display(), "fs.commit.temp_replaced");
+            Err(FsError::Unsafe {
+                path: temp_path.to_path_buf(),
+                op: FsOp::Rename,
+                rule: FsUnsafeRule::TempReplaced,
+            })
+        }
     }
 
     /// Unlink the temp file (both tags).
@@ -354,8 +428,11 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// Phase 1: create the temp beside `name` in `dir` (`O_CREAT | O_EXCL | O_NOFOLLOW |
-/// O_CLOEXEC`, `0600`), write `bytes`, apply owner then mode per `opts` (and check the mode
-/// with `fstat`), `fsync`, and read back through a fresh descriptor when `opts.read_back`.
+/// O_NOCTTY | O_CLOEXEC`, `0600`), write `bytes`, apply owner then mode per `opts` (and check
+/// the mode with `fstat`), `fsync`, and read back through a fresh descriptor when
+/// `opts.read_back`. A [`StageTag::Tx`] stage is made durable with a directory `fsync`.
+///
+/// Refused through a [`super::DirTrust::Unchecked`] handle ([`FsUnsafeRule::UncheckedDir`]).
 ///
 /// ```no_run
 /// use ouro_config::fs::{Dir, Expect, RealFs, StageTag, WriteOpts, stage};
@@ -373,6 +450,7 @@ pub fn stage<F: FsOps>(
     tag: StageTag,
 ) -> Result<Staged, FsError> {
     check_name(dir, name, FsOp::OpenTemp)?;
+    dir.check_writable(FsOp::OpenTemp)?;
     let random = tag == StageTag::Random;
     let temp_name = match &tag {
         StageTag::Random => {
@@ -387,38 +465,79 @@ pub fn stage<F: FsOps>(
         .openat2(
             dir.as_fd(),
             &temp_name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::WRONLY
+                | OFlags::CREATE
+                | OFlags::EXCL
+                | OFlags::NOFOLLOW
+                | OFlags::NOCTTY
+                | OFlags::CLOEXEC,
             Mode::from_bits_truncate(0o600),
             BENEATH,
         )
         .map_err(|e| map_io(temp_path.clone(), FsOp::OpenTemp, e))?;
     let digest = sha256(bytes);
-    let filled = fill_temp(fs, dir, name, &temp_name, &fd, bytes, opts, &digest);
-    drop(fd);
-    if let Err(error) = filled {
-        unlink_logged(fs, dir, &temp_name);
-        return Err(error);
-    }
+    let filled = mark_live(fs, &fd, &temp_path, random)
+        .and_then(|()| fill_temp(fs, dir, name, &temp_name, &fd, bytes, opts, &digest))
+        .and_then(|sampled| {
+            if !random {
+                fsync_dir(fs, dir)?;
+            }
+            Ok(sampled)
+        });
+    let sampled = match filled {
+        Ok(sampled) => sampled,
+        Err(error) => {
+            drop(fd);
+            unlink_logged(fs, dir, &temp_name);
+            return Err(error);
+        }
+    };
     tracing::debug!(path = %temp_path.display(), bytes = bytes.len(), "fs.stage");
     Ok(Staged {
         dir: staged_dir,
         name: name.to_owned(),
         temp_name,
+        temp_fd: fd,
         digest,
         opts: *opts,
+        sampled,
         random,
         renamed: false,
         done: false,
     })
 }
 
+/// A [`StageTag::Random`] temp carries a shared `flock` while its [`Staged`] lives, so the
+/// stray sweep of another writer can tell it from a stray (review B-m1).
+fn mark_live<F: FsOps>(
+    fs: &F,
+    fd: &OwnedFd,
+    temp_path: &std::path::Path,
+    random: bool,
+) -> Result<(), FsError> {
+    if !random {
+        return Ok(());
+    }
+    fs.flock(fd.as_fd(), FlockOperation::NonBlockingLockShared)
+        .map_err(|e| map_io(temp_path.to_path_buf(), FsOp::Lock, e))
+}
+
+/// Whether `opts` keeps anything of the existing target.
+fn uses_preserve(opts: &WriteOpts) -> bool {
+    !matches!(opts.mode, ModeSpec::Exact(_)) || opts.owner == OwnerSpec::Preserve
+}
+
+fn is_regular(stat: &Stat) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+}
+
+/// `(uid, gid, mode)` of a target, as `Preserve` uses it.
+fn ids(stat: &Stat) -> (u32, u32, u32) {
+    (stat.st_uid, stat.st_gid, stat.st_mode & 0o7777)
+}
+
 /// Write, chown, chmod, verify the mode, fsync and optionally read back the freshly created
-/// temp.
-///
-/// `fchown` runs before `fchmod`: Linux clears the setuid and setgid bits on every chown, root
-/// included (chown(2)), so the opposite order would silently drop them. The mode is then read
-/// back with `fstat`; a kernel that did not apply the requested bits fails with
-/// [`FsError::ModeMismatch`] before anything is committed.
+/// temp. Returns the regular target's `(uid, gid, mode)` as sampled for `Preserve`.
 #[expect(clippy::too_many_arguments, reason = "internal helper of `stage`")]
 fn fill_temp<F: FsOps>(
     fs: &F,
@@ -429,18 +548,42 @@ fn fill_temp<F: FsOps>(
     bytes: &[u8],
     opts: &WriteOpts,
     digest: &[u8; 32],
-) -> Result<(), FsError> {
+) -> Result<Option<(u32, u32, u32)>, FsError> {
     let temp_path = join(dir, temp_name);
-    let err = |op| move |e| map_io(join(dir, temp_name), op, e);
-    fs.write_all(fd.as_fd(), bytes).map_err(err(FsOp::Write))?;
-    let target = if !matches!(opts.mode, ModeSpec::Exact(_)) || opts.owner == OwnerSpec::Preserve {
+    fs.write_all(fd.as_fd(), bytes)
+        .map_err(|e| map_io(temp_path.clone(), FsOp::Write, e))?;
+    let target = if uses_preserve(opts) {
         fs.fstatat_nofollow(dir.as_fd(), name)
             .map_err(|e| map_io(join(dir, name), FsOp::Stat, e))?
-            .filter(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+            .filter(is_regular)
     } else {
         None
     };
-    let owner = match (opts.owner, &target) {
+    apply_owner_mode(fs, &temp_path, fd, opts, target.as_ref())?;
+    fs.fsync(fd.as_fd())
+        .map_err(|e| map_io(temp_path.clone(), FsOp::Fsync, e))?;
+    if opts.read_back {
+        read_back(fs, dir, temp_name, digest)?;
+    }
+    Ok(target.as_ref().map(ids))
+}
+
+/// Apply the owner, then the mode, of `opts` to the temp `fd` (`target`: the existing regular
+/// target, for `Preserve`), then check the mode with `fstat`.
+///
+/// `fchown` runs before `fchmod`: Linux clears the setuid and setgid bits on every chown, root
+/// included (chown(2)), so the opposite order would silently drop them. The mode is then read
+/// back with `fstat`; a kernel that did not apply the requested bits fails with
+/// [`FsError::ModeMismatch`] before anything is committed.
+fn apply_owner_mode<F: FsOps>(
+    fs: &F,
+    temp_path: &std::path::Path,
+    fd: &OwnedFd,
+    opts: &WriteOpts,
+    target: Option<&Stat>,
+) -> Result<(), FsError> {
+    let err = |op| move |e| map_io(temp_path.to_path_buf(), op, e);
+    let owner = match (opts.owner, target) {
         (OwnerSpec::Exact { uid, gid }, _) => Some((uid, gid)),
         (OwnerSpec::Preserve, Some(existing)) => {
             let temp = fs.fstat(fd.as_fd()).map_err(err(FsOp::Stat))?;
@@ -457,11 +600,10 @@ fn fill_temp<F: FsOps>(
         )
         .map_err(err(FsOp::Chown))?;
     }
-    let bits = match (opts.mode, &target) {
+    let bits = match (opts.mode, target) {
         (ModeSpec::Exact(bits), _) => bits & 0o7777,
-        (ModeSpec::Preserve | ModeSpec::PreserveIncludingSetId, Some(existing)) => {
-            existing.st_mode & 0o7777
-        }
+        (ModeSpec::Preserve, Some(existing)) => existing.st_mode & 0o1777,
+        (ModeSpec::PreserveIncludingSetId, Some(existing)) => existing.st_mode & 0o7777,
         (ModeSpec::Preserve | ModeSpec::PreserveIncludingSetId, None) => NEW_FILE_MODE,
     };
     fs.fchmod(fd.as_fd(), Mode::from_bits_truncate(bits))
@@ -470,16 +612,12 @@ fn fill_temp<F: FsOps>(
     if actual != bits {
         tracing::error!(path = %temp_path.display(), expected = bits, actual, "fs.stage.mode_mismatch");
         return Err(FsError::ModeMismatch {
-            path: temp_path,
+            path: temp_path.to_path_buf(),
             expected: bits,
             actual,
         });
     }
-    fs.fsync(fd.as_fd()).map_err(err(FsOp::Fsync))?;
-    if opts.read_back {
-        read_back(fs, dir, temp_name, digest)?;
-    }
-    tracing::trace!(path = %temp_path.display(), mode = bits, owner = ?owner, "fs.stage.filled");
+    tracing::trace!(path = %temp_path.display(), mode = bits, owner = ?owner, "fs.stage.owner_mode");
     Ok(())
 }
 
@@ -511,9 +649,17 @@ fn temp_name_with(name: &CStr, tag: &[u8], suffix: &[u8]) -> CString {
     CString::new(bytes).unwrap_or_default()
 }
 
-/// Remove `.<x>.ouro-<16 hex>.tmp` strays owned by us and older than one hour. Best effort:
-/// every failure is logged. `.stage` files are never touched.
+/// Remove `.<x>.ouro-<16 hex>.tmp` strays owned by us, older than one hour and held by no
+/// live [`Staged`]. Best effort, under the directory's lock (one attempt; a busy lock skips
+/// the sweep): every failure is logged. `.stage` files are never touched (review B-m1).
 fn remove_stale_temps<F: FsOps>(fs: &F, dir: &Dir) {
+    let _lock = match DirLock::try_once(fs, dir) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::warn!(path = %dir.path().display(), %error, "fs.stray_sweep_skipped");
+            return;
+        }
+    };
     let mut entries = Vec::new();
     if let Err(error) = fs.read_dir_names(dir.as_fd(), &mut entries) {
         tracing::warn!(path = %dir.path().display(), %error, "fs.stray_scan_failed");
@@ -527,10 +673,14 @@ fn remove_stale_temps<F: FsOps>(fs: &F, dir: &Dir) {
     for entry in entries.iter().filter(|e| is_random_temp(e.to_bytes())) {
         match fs.fstatat_nofollow(dir.as_fd(), entry) {
             Ok(Some(stat))
-                if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                if is_regular(&stat)
                     && stat.st_uid == euid
                     && u64::try_from(stat.st_mtime).unwrap_or(u64::MAX) < cutoff =>
             {
+                if temp_is_live(fs, dir, entry, &stat) {
+                    tracing::debug!(path = %join(dir, entry).display(), "fs.stray_live");
+                    continue;
+                }
                 tracing::info!(path = %join(dir, entry).display(), "fs.stray_removed");
                 unlink_logged(fs, dir, entry);
             }
@@ -540,6 +690,24 @@ fn remove_stale_temps<F: FsOps>(fs: &F, dir: &Dir) {
             }
         }
     }
+}
+
+/// Whether a [`Staged`] still holds the temp `name` (its shared `flock`). Anything that cannot
+/// be checked counts as live, so a doubt never removes a file.
+fn temp_is_live<F: FsOps>(fs: &F, dir: &Dir, name: &CStr, seen: &Stat) -> bool {
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let Ok(fd) = fs.openat2(dir.as_fd(), name, flags, Mode::empty(), BENEATH) else {
+        return true;
+    };
+    match fs.fstat(fd.as_fd()) {
+        Ok(now) if (now.st_dev, now.st_ino) == (seen.st_dev, seen.st_ino) => {}
+        _ => return true,
+    }
+    // Closing `fd` releases this probe's lock. Only the `Staged` that created a temp ever
+    // locks it, so once the probe got the lock no live holder can appear before the unlink.
+    fs.flock(fd.as_fd(), FlockOperation::NonBlockingLockExclusive)
+        .is_err()
 }
 
 /// `.<x>.ouro-<16 lowercase hex>.tmp` with a non-empty `<x>`.

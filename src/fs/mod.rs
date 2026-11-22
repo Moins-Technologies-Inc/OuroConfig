@@ -1,10 +1,12 @@
 //! The one atomic writer of OuroHub and its safe directory traversal (CORE-003c, ruling R2).
 //!
 //! Every syscall goes through the [`FsOps`] seam; [`RealFs`] implements it with safe `rustix`
-//! wrappers (no `unsafe`, E14). Privileged writers (CORE-009) and System trust resolve every
-//! path with [`Dir::open_beneath`] from a [`Root`]; User-trust store writes use
-//! [`Dir::open_user`]. A write is two-phase: [`stage`] then [`Staged::commit`] with an
-//! [`Expect`] precondition checked under the directory `flock`.
+//! wrappers (no `unsafe`, E14). Privileged writers (CORE-009) open every directory they write
+//! with [`Dir::open_trusted`] from a [`Root`] and a [`LockDir`] (each component checked,
+//! review B-M3); [`Dir::open_beneath`] is for reads and refuses writes. User-trust store writes
+//! use [`Dir::open_user`]. A write is two-phase: [`stage`] then [`Staged::commit`] with an
+//! [`Expect`] precondition checked under the directory's lock, a lock file nobody else can
+//! open (review B-M1). A failure after the rename is [`FsError::CommittedUnverified`].
 //!
 //! ```
 //! use ouro_config::fs::{Dir, Expect, ModeSpec, RealFs, WriteOpts, atomic_replace};
@@ -26,7 +28,7 @@ mod writer;
 
 pub use dir::{Dir, DirTrust, Root};
 pub use error::{FsError, FsOp, FsUnsafeRule};
-pub use lock::{LockDir, LockPolicy};
+pub use lock::{LockDir, LockPolicy, SYSTEM_LOCK_DIR};
 pub use ops::{
     FlockOperation, FsOps, Gid, Mode, OFlags, RealFs, RenameFlags, ResolveFlags, Stat, Uid,
 };

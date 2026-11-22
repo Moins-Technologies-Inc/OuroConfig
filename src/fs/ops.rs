@@ -190,12 +190,12 @@ impl FsOps for RealFs {
 }
 
 /// Open `path` read-only and non-blocking (symlinks followed), so a FIFO or a device cannot
-/// stall a User-trust read; `O_CLOEXEC` comes from `std`.
+/// stall a User-trust read, with `O_NOCTTY` (review B-m7); `O_CLOEXEC` comes from `std`.
 #[cfg(feature = "store")]
 pub(crate) fn open_nonblocking(path: &std::path::Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
+        .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits().cast_signed())
         .open(path)
 }

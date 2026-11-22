@@ -158,14 +158,16 @@ pub enum FsError {
         /// Violated safety rule.
         rule: FsUnsafeRule,
     },
-    /// Target already exists when [`super::Expect::Absent`] was required.
+    /// Target already exists when [`super::Expect::Absent`] was required, or (op
+    /// [`FsOp::OpenTemp`]) the temp or stage file to create already exists.
     Exists {
         /// Target path.
         path: PathBuf,
         /// Operation that failed.
         op: FsOp,
     },
-    /// Target file or directory was not found.
+    /// Target file or directory was not found (op [`FsOp::Rename`] with the temp's path: the
+    /// staged temp is gone).
     NotFound {
         /// Target path.
         path: PathBuf,
@@ -305,6 +307,14 @@ impl fmt::Display for FsError {
             Self::Unsafe { path, op, rule } => {
                 write!(f, "unsafe fs operation {op} on {}: {rule}", path.display())
             }
+            Self::Exists {
+                path,
+                op: FsOp::OpenTemp,
+            } => write!(
+                f,
+                "open_temp: temp or stage file {} already exists",
+                path.display()
+            ),
             Self::Exists { path, op } => {
                 write!(f, "{op}: target {} already exists", path.display())
             }

@@ -23,7 +23,7 @@ use std::time::Duration;
 use common::{RecFs, USER_LOCK_FILE, chmod, mode_of, my_uid, names, precreate_lock_dir, tmp};
 use ouro_config::fs::{
     Dir, Expect, FlockOperation, FsError, FsOp, FsOps, FsUnsafeRule, LockDir, LockPolicy, RealFs,
-    Root, StageTag, TxId, WriteOpts, atomic_replace, stage,
+    Root, StageTag, TxId, WriteOpts, atomic_replace, remove, stage,
 };
 
 fn short() -> LockPolicy {
@@ -141,19 +141,14 @@ fn a_user_directory_owned_by_another_uid_is_not_locked() {
     let last = t.path().file_name().unwrap().to_str().unwrap();
     *fs.fake_owner.borrow_mut() = Some((std::ffi::CString::new(last).unwrap(), 4242));
     let dir = Dir::open_user(&fs, t.path()).unwrap();
-    let result = atomic_replace(
-        &fs,
-        &dir,
-        c"a.toml",
-        b"x",
-        &WriteOpts::default(),
-        &Expect::Absent,
-    );
+    std::fs::write(t.path().join("a.toml"), "x").unwrap();
+    let result = remove(&fs, &dir, c"a.toml", &Expect::Any);
     assert_eq!(
         unsafe_rule(result),
         (FsOp::Lock, FsUnsafeRule::UntrustedOwner { uid: 4242 })
     );
-    assert!(!t.path().join("a.toml").exists());
+    assert!(t.path().join("a.toml").exists());
+    assert!(!t.path().join(USER_LOCK_FILE).exists());
 }
 
 #[test]
@@ -192,7 +187,10 @@ fn a_trusted_dir_locks_a_keyed_file_in_the_lock_dir_not_the_directory() {
     .unwrap();
     let meta = std::fs::metadata(t.path().join("etc/pam.d")).unwrap();
     let key = format!("{:016x}-{:016x}.lock", meta.dev(), meta.ino());
-    assert_eq!(names(&t.path().join("run/ouro/fs-locks")), [key.clone()]);
+    assert_eq!(
+        names(&t.path().join("run/ouro/fs-locks")),
+        std::slice::from_ref(&key)
+    );
     let lock = t.path().join("run/ouro/fs-locks").join(&key);
     assert_eq!(mode_of(&lock) & 0o077, 0, "{:o}", mode_of(&lock));
     // Nothing is left in the target directory: no lock file, no temp.
