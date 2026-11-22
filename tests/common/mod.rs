@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
@@ -91,9 +91,10 @@ pub struct RecFs {
     pub fail_op: RefCell<Option<(&'static str, i32)>>,
     /// Fail `fsync` of directories only, with `EIO`.
     pub fail_dir_fsync: Cell<bool>,
-    /// Report this owner uid from `fstat` for descriptors opened by this final name.
+    /// Report this owner uid from `fstat` for the inode of anything opened by this final
+    /// name, through every descriptor of it (duplicates included; review R2-2: keyed by
+    /// descriptor number, a `dup` kept by `stage` saw the real owner).
     pub fake_owner: RefCell<Option<(CString, u32)>>,
-    faked_fds: RefCell<HashMap<RawFd, u32>>,
     faked_inodes: RefCell<HashMap<(u64, u64), u32>>,
     /// Report this effective uid from `geteuid`.
     pub fake_euid: Cell<Option<u32>>,
@@ -176,7 +177,10 @@ impl FsOps for RecFs {
                 .next()
                 .unwrap_or_default();
             if last == name.to_bytes() {
-                self.faked_fds.borrow_mut().insert(fd.as_raw_fd(), *uid);
+                let stat = RealFs.fstat(fd.as_fd())?;
+                self.faked_inodes
+                    .borrow_mut()
+                    .insert((stat.st_dev, stat.st_ino), *uid);
             }
         }
         Ok(fd)
@@ -254,9 +258,6 @@ impl FsOps for RecFs {
     fn fstat(&self, fd: BorrowedFd<'_>) -> io::Result<Stat> {
         self.enter("fstat")?;
         let mut stat = RealFs.fstat(fd)?;
-        if let Some(uid) = self.faked_fds.borrow().get(&fd.as_raw_fd()) {
-            stat.st_uid = *uid;
-        }
         if let Some(uid) = self.faked_inodes.borrow().get(&(stat.st_dev, stat.st_ino)) {
             stat.st_uid = *uid;
         }
