@@ -592,3 +592,38 @@ fn a_fifo_layer_file_is_unreadable_and_does_not_block() {
         "{warnings:?}"
     );
 }
+
+/// Review N1: a refused key whose quoted name holds a newline cannot break out of the repair
+/// comment; after the repair no new key is active and exactly one line is added.
+#[test]
+fn repair_never_turns_part_of_a_refused_key_into_active_toml() {
+    let fx = Fx::new();
+    let original = "[lt]\nweights = { a = 1, \"z\\nt = 'injected'\\n#\" = \"bad\" }\n";
+    let user = fx.put("config/ouro/config.toml", original);
+    let (store, warnings) = fx.open();
+    assert_eq!(broken(&warnings).len(), 1, "{warnings:?}");
+    assert_eq!(store.get::<Lt>().unwrap().t(), "default");
+    let outcome = store.repair(WritableLayer::User, |_| true).unwrap();
+    assert!(
+        matches!(outcome, RepairOutcome::Repaired { .. }),
+        "{outcome:?}"
+    );
+    let regenerated = std::fs::read_to_string(&user).unwrap();
+    assert_eq!(
+        regenerated.lines().count(),
+        original.lines().count() + 1,
+        "{regenerated}"
+    );
+    assert!(
+        regenerated
+            .lines()
+            .all(|l| !l.trim_start().starts_with("t =")),
+        "{regenerated}"
+    );
+    let (store, warnings) = fx.open();
+    assert!(broken(&warnings).is_empty(), "{warnings:?}\n{regenerated}");
+    let lt = store.get::<Lt>().unwrap();
+    assert_eq!(lt.t(), "default", "{regenerated}");
+    assert_eq!(lt.weights().get("a"), Some(&1), "{regenerated}");
+    assert_eq!(lt.weights().len(), 1, "{regenerated}");
+}

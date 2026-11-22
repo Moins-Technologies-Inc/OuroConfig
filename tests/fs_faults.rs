@@ -12,8 +12,8 @@ mod common;
 
 use common::{RecFs, my_gid, my_uid, names, tmp};
 use ouro_config::fs::{
-    Dir, Expect, FsError, FsOp, FsOps, OwnerSpec, RealFs, StageTag, WriteOpts, atomic_replace,
-    fingerprint, fsync_dir, stage, staged_files,
+    Dir, Expect, FlockOperation, FsError, FsOp, FsOps, OwnerSpec, RealFs, StageTag, WriteOpts,
+    atomic_replace, fingerprint, fsync_dir, stage, staged_files,
 };
 
 const OLD: &[u8] = b"[a]\nkey = \"old\"\n";
@@ -164,12 +164,20 @@ fn commit_takes_the_directory_lock_and_releases_it() {
     let (_t, dir, expect) = old_file();
     let fs = RecFs::default();
     atomic_replace(&fs, &dir, c"c.toml", NEW, &WriteOpts::default(), &expect).unwrap();
-    assert_eq!(
-        fs.count("flock"),
-        2,
-        "lock + unlock: {:?}",
-        fs.calls.borrow()
-    );
+    // Every exclusive lock (the stray sweep's and the commit's, review B-M1/B-m1) is released
+    // explicitly; the temp's shared liveness lock goes with its descriptor.
+    let flocks = fs.flocks.borrow();
+    let exclusive = flocks
+        .iter()
+        .filter(|op| **op == FlockOperation::NonBlockingLockExclusive)
+        .count();
+    let unlocks = flocks
+        .iter()
+        .filter(|op| **op == FlockOperation::Unlock)
+        .count();
+    assert!(exclusive >= 1, "no exclusive lock: {flocks:?}");
+    assert_eq!(exclusive, unlocks, "lock + unlock: {flocks:?}");
+    drop(flocks);
     // A second writer can lock the directory again.
     atomic_replace(
         &RealFs,

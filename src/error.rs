@@ -190,6 +190,19 @@ pub enum ConfigError {
         /// Dev-build backtrace.
         backtrace: DevBacktrace,
     },
+    /// System trust: a System file names a preset or profile (`layers.preset`,
+    /// `layers.profile`) that does not exist (fail closed, E16; review B-M4).
+    #[error("{layer} {name:?} is named by the system configuration but {path} does not exist")]
+    MissingLayerTarget {
+        /// [`Layer::Preset`] or [`Layer::Profile`].
+        layer: Layer,
+        /// The name the System file gives.
+        name: String,
+        /// The file that should exist, as the production layout names it.
+        path: PathBuf,
+        /// Dev-build backtrace.
+        backtrace: DevBacktrace,
+    },
     /// A write or repair in a read-only trust mode.
     #[error(
         "{trust:?} configuration is read-only here (system config is changed through ouro priv)"

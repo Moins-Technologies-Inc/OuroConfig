@@ -6,6 +6,7 @@
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use super::writer::Fingerprint;
 
@@ -95,6 +96,24 @@ pub enum FsUnsafeRule {
     ExpectedAbsolutePath,
     /// An existing path component is not a directory.
     NotDirectory,
+    /// A directory, lock directory or lock file is owned by a uid other than root or the
+    /// trusted owner (review B-M1, B-M3).
+    UntrustedOwner {
+        /// Owner found.
+        uid: u32,
+    },
+    /// Others can write the directory (group or world write without the sticky bit, or any
+    /// group or world write on the directory written into), or open the lock file (review
+    /// B-M1, B-M3).
+    OpenToOthers {
+        /// Mode bits found.
+        mode: u32,
+    },
+    /// A write through a [`super::Dir::open_beneath`] handle, whose chain was never checked;
+    /// privileged writes use [`super::Dir::open_trusted`] (review B-M3).
+    UncheckedDir,
+    /// The temp file was replaced between `stage` and `commit` (review B-M3).
+    TempReplaced,
 }
 
 impl fmt::Display for FsUnsafeRule {
@@ -111,6 +130,14 @@ impl fmt::Display for FsUnsafeRule {
             Self::InvalidName => "invalid single file name",
             Self::ExpectedAbsolutePath => "absolute path required",
             Self::NotDirectory => "path component is not a directory",
+            Self::UntrustedOwner { uid } => {
+                return write!(f, "owned by untrusted uid {uid}");
+            }
+            Self::OpenToOthers { mode } => {
+                return write!(f, "open to other users (mode {mode:o})");
+            }
+            Self::UncheckedDir => "write through an unchecked directory handle refused",
+            Self::TempReplaced => "the staged temp file was replaced before the commit",
         };
         f.write_str(msg)
     }
@@ -193,6 +220,24 @@ pub enum FsError {
         /// Underlying OS error.
         source: io::Error,
     },
+    /// The rename replaced the target, but verifying it afterwards failed (review B-M2): the
+    /// target holds the new bytes. A journal records this as written, never as "nothing
+    /// changed"; [`FsError::is_committed`] tells the two apart.
+    CommittedUnverified {
+        /// Target path.
+        path: PathBuf,
+        /// Whether the directory `fsync` after the rename succeeded (or was not asked for).
+        durable: bool,
+        /// The failure after the rename (read-back error or mismatch, `fstat`).
+        source: Box<FsError>,
+    },
+    /// A [`super::LockPolicy`] outside its bounds (review B-m6).
+    InvalidLockPolicy {
+        /// Attempts asked for.
+        attempts: u32,
+        /// Pause asked for.
+        backoff: Duration,
+    },
     /// Transaction identifier did not match `[a-z0-9]{1,32}`.
     InvalidTxId {
         /// Rejected transaction identifier.
@@ -222,9 +267,17 @@ impl FsError {
             | Self::ModeMismatch { path, .. }
             | Self::Permission { path, .. }
             | Self::Lock { path, .. }
-            | Self::Io { path, .. } => Some(path.as_path()),
-            Self::InvalidTxId { .. } => None,
+            | Self::Io { path, .. }
+            | Self::CommittedUnverified { path, .. } => Some(path.as_path()),
+            Self::InvalidTxId { .. } | Self::InvalidLockPolicy { .. } => None,
         }
+    }
+
+    /// Whether the target was replaced although the call failed
+    /// ([`FsError::CommittedUnverified`]); every other error means nothing was renamed.
+    #[must_use]
+    pub const fn is_committed(&self) -> bool {
+        matches!(self, Self::CommittedUnverified { .. })
     }
 
     /// Return the filesystem operation associated with this error, if applicable.
@@ -240,7 +293,8 @@ impl FsError {
             | Self::Io { op, .. } => Some(*op),
             Self::ReadBackMismatch { .. } => Some(FsOp::ReadBack),
             Self::ModeMismatch { .. } => Some(FsOp::Chmod),
-            Self::InvalidTxId { .. } => None,
+            Self::CommittedUnverified { source, .. } => source.op(),
+            Self::InvalidTxId { .. } | Self::InvalidLockPolicy { .. } => None,
         }
     }
 }
@@ -278,6 +332,20 @@ impl fmt::Display for FsError {
             Self::Lock { path, op, source } => {
                 write!(f, "{op}: lock failed on {}: {source}", path.display())
             }
+            Self::CommittedUnverified { path, source, .. } => write!(
+                f,
+                "committed {} but could not verify it: {source}",
+                path.display()
+            ),
+            Self::InvalidLockPolicy { attempts, backoff } => write!(
+                f,
+                "lock policy {attempts} x {backoff:?} is outside 1..={MAX_ATTEMPTS} attempts, \
+                 {MIN_BACKOFF:?}..={MAX_BACKOFF:?} apart, {MAX_TOTAL:?} in total",
+                MAX_ATTEMPTS = super::lock::MAX_ATTEMPTS,
+                MIN_BACKOFF = super::lock::MIN_BACKOFF,
+                MAX_BACKOFF = super::lock::MAX_BACKOFF,
+                MAX_TOTAL = super::lock::MAX_TOTAL,
+            ),
             Self::InvalidTxId { value } => {
                 write!(
                     f,
@@ -297,6 +365,7 @@ impl std::error::Error for FsError {
             Self::Permission { source, .. }
             | Self::Lock { source, .. }
             | Self::Io { source, .. } => Some(source),
+            Self::CommittedUnverified { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }

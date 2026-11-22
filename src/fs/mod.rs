@@ -19,12 +19,14 @@
 
 mod dir;
 mod error;
+mod lock;
 mod ops;
 mod recover;
 mod writer;
 
-pub use dir::{Dir, LockPolicy, Root};
+pub use dir::{Dir, DirTrust, Root};
 pub use error::{FsError, FsOp, FsUnsafeRule};
+pub use lock::{LockDir, LockPolicy};
 pub use ops::{
     FlockOperation, FsOps, Gid, Mode, OFlags, RealFs, RenameFlags, ResolveFlags, Stat, Uid,
 };

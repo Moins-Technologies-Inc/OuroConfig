@@ -51,11 +51,30 @@ pub fn mode_of(path: &Path) -> u32 {
     std::fs::symlink_metadata(path).unwrap().mode() & 0o7777
 }
 
-/// Sorted entry names of `dir`.
+/// Create the lock directory `run/ouro/fs-locks` of a fixture root as `LockDir::open` would
+/// (`0755`, `0755`, `0700`), so tests of other rules do not depend on its creation.
+pub fn precreate_lock_dir(root: &Path) {
+    std::fs::create_dir_all(root.join("run/ouro/fs-locks")).unwrap();
+    for (dir, mode) in [
+        ("run", 0o755),
+        ("run/ouro", 0o755),
+        ("run/ouro/fs-locks", 0o700),
+    ] {
+        chmod(&root.join(dir), mode);
+    }
+}
+
+/// Name of the permanent per-directory lock file of User-trust writes (review B-M1).
+pub const USER_LOCK_FILE: &str = ".ouro.lock";
+
+/// Sorted entry names of `dir`, without the directory's lock file [`USER_LOCK_FILE`] (a
+/// permanent, documented fixture of every directory a User-trust writer committed into; the
+/// lock tests check it on its own).
 pub fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != USER_LOCK_FILE)
         .collect();
     v.sort();
     v
@@ -83,9 +102,26 @@ pub struct RecFs {
     pub fchown_noop: Cell<bool>,
     /// Record `fchmod` but do not call it (succeeds).
     pub fchmod_noop: Cell<bool>,
+    /// Every `openat2`, as `(path, flags)`.
+    pub opens: RefCell<Vec<(CString, OFlags)>>,
+    /// Every `flock` operation, in order.
+    pub flocks: RefCell<Vec<FlockOperation>>,
 }
 
 impl RecFs {
+    /// Every `openat2` of a non-directory (a file read, a temp, a lock file) whose flags lack
+    /// `O_NOCTTY` (review B-m7).
+    pub fn opens_without_noctty(&self) -> Vec<(CString, OFlags)> {
+        self.opens
+            .borrow()
+            .iter()
+            .filter(|(_, flags)| {
+                !flags.contains(OFlags::DIRECTORY) && !flags.contains(OFlags::NOCTTY)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Number of calls of operation `op` so far.
     pub fn count(&self, op: &str) -> usize {
         self.calls.borrow().iter().filter(|c| **c == op).count()
@@ -119,6 +155,7 @@ impl FsOps for RecFs {
         resolve: ResolveFlags,
     ) -> io::Result<OwnedFd> {
         self.enter("openat2")?;
+        self.opens.borrow_mut().push((path.to_owned(), flags));
         let fd = RealFs.openat2(dir, path, flags, mode, resolve)?;
         if let Some((name, uid)) = &*self.fake_owner.borrow() {
             let last = path
@@ -191,6 +228,7 @@ impl FsOps for RecFs {
     }
     fn flock(&self, fd: BorrowedFd<'_>, op: FlockOperation) -> io::Result<()> {
         self.enter("flock")?;
+        self.flocks.borrow_mut().push(op);
         RealFs.flock(fd, op)
     }
     fn mkdirat(&self, dir: BorrowedFd<'_>, name: &CStr, mode: Mode) -> io::Result<()> {

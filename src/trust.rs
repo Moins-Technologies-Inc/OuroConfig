@@ -26,6 +26,11 @@ pub(crate) const ETC_OURO: &str = "/etc/ouro";
 /// Packaged presets and profiles.
 pub(crate) const SHARE_OURO: &str = "/usr/share/ouro";
 
+/// The host layer's file name stem for the raw host name `raw` (RED scaffolding).
+pub(crate) fn host_layer_name(raw: &str) -> String {
+    raw.to_owned()
+}
+
 /// The lowercase `uname` node name, if it is UTF-8 (the host layer's name in both trusts).
 pub(crate) fn uname_hostname() -> Option<String> {
     rustix::system::uname()
@@ -372,8 +377,16 @@ pub(crate) fn untrusted(path: &Path, rule: TrustRule) -> ConfigError {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostSource, SystemRoot};
+    use super::{HostSource, SystemRoot, host_layer_name};
     use crate::fs::{RealFs, Root};
+
+    /// Review N3: the lowercasing is checked on fixed inputs, whatever the host is called.
+    #[test]
+    fn host_layer_names_are_lowercase_on_every_host() {
+        assert_eq!(host_layer_name("BOX1"), "box1");
+        assert_eq!(host_layer_name("Work-Station"), "work-station");
+        assert_eq!(host_layer_name("box1"), "box1");
+    }
 
     /// CORE-003 section 1: the host layer is selected by the lowercase `uname` node name, in
     /// System trust as in User trust (review M4).

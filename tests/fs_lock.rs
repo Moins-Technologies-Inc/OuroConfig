@@ -1,6 +1,7 @@
 //! The directory lock (review M2, m6): a non-blocking `flock` with a bounded, configurable
 //! retry that ends in `FsError::Lock`, taken on a fresh open file description so two commits
-//! through one `Dir` are serialised too.
+//! through one `Dir` are serialised too. Since review B-M1 the lock is the directory's lock
+//! file (`.ouro.lock` in User trust), not the directory itself.
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
@@ -12,13 +13,14 @@ mod common;
 
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Barrier;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use common::{names, tmp};
+use common::{USER_LOCK_FILE, names, tmp};
 use ouro_config::fs::{
     Dir, Expect, FlockOperation, FsError, FsOps, Gid, LockPolicy, Mode, OFlags, OwnerSpec, RealFs,
     RenameFlags, ResolveFlags, StageTag, Stat, TxId, Uid, WriteOpts, atomic_replace,
@@ -29,15 +31,20 @@ use ouro_config::fs::{
 const BLOCKED: Duration = Duration::from_secs(10);
 
 fn short() -> LockPolicy {
-    LockPolicy {
-        attempts: 3,
-        backoff: Duration::from_millis(10),
-    }
+    LockPolicy::new(3, Duration::from_millis(10)).unwrap()
 }
 
-/// A second open file description of `path`, holding `LOCK_EX` (another process's writer).
-fn hold_lock(path: &Path) -> Dir {
-    let holder = Dir::open_user(&RealFs, path).unwrap();
+/// Another Ouro writer of the User-trust directory `path`: a second open file description of
+/// its lock file (review B-M1), holding `LOCK_EX`.
+fn hold_lock(path: &Path) -> std::fs::File {
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path.join(USER_LOCK_FILE))
+        .unwrap();
     RealFs
         .flock(holder.as_fd(), FlockOperation::LockExclusive)
         .unwrap();
@@ -149,10 +156,7 @@ fn the_commit_succeeds_when_the_holder_releases_within_the_bound() {
     let holder = hold_lock(t.path());
     let dir = Dir::open_user(&RealFs, t.path())
         .unwrap()
-        .with_lock_policy(LockPolicy {
-            attempts: 200,
-            backoff: Duration::from_millis(10),
-        });
+        .with_lock_policy(LockPolicy::new(200, Duration::from_millis(10)).unwrap());
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
         drop(holder);

@@ -532,3 +532,39 @@ fn fingerprint_differs_when_content_differs() {
     std::fs::write(t.path().join("a"), "x").unwrap();
     assert_ne!(fp_of(&dir, c"a", b"x"), fp_of(&dir, c"a", b"y"));
 }
+
+/// Security review B-m1: a temp whose `Staged` is still alive is never swept, however old its
+/// modification time; its commit succeeds.
+#[test]
+fn the_stray_sweep_never_removes_a_live_temp() {
+    let (t, dir) = setup();
+    let first = stage(
+        &RealFs,
+        &dir,
+        c"a.conf",
+        b"a\n",
+        &WriteOpts::default(),
+        StageTag::Random,
+    )
+    .unwrap();
+    let temp = t.path().join(first.temp_name().to_str().unwrap());
+    std::fs::File::options()
+        .write(true)
+        .open(&temp)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(7200))
+        .unwrap();
+    let second = stage(
+        &RealFs,
+        &dir,
+        c"b.conf",
+        b"b\n",
+        &WriteOpts::default(),
+        StageTag::Random,
+    )
+    .unwrap();
+    assert!(temp.exists(), "live temp swept");
+    first.commit(&RealFs, &Expect::Any).unwrap();
+    second.commit(&RealFs, &Expect::Any).unwrap();
+    assert_eq!(names(t.path()), ["a.conf", "b.conf"]);
+}

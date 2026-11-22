@@ -1,6 +1,8 @@
 //! Owner and mode of staged files (review M1, m3): `fchown` runs before `fchmod`, so the
 //! setuid and setgid bits of `ModeSpec::Exact` survive; `OwnerSpec::Preserve` keeps the
 //! existing target's owner and group; the final mode is verified before the commit.
+//! Security review B-m2, B-m3: `ModeSpec::Preserve` drops setuid and setgid unless
+//! `ModeSpec::PreserveIncludingSetId` asks for them, and is re-read under the commit's lock.
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
@@ -13,9 +15,10 @@ mod common;
 use std::ffi::CString;
 use std::os::unix::fs::MetadataExt;
 
-use common::{RecFs, mode_of, my_gid, my_uid, names, tmp};
+use common::{RecFs, chmod, mode_of, my_gid, my_uid, names, tmp};
 use ouro_config::fs::{
-    Dir, Expect, FsError, FsOp, ModeSpec, OwnerSpec, RealFs, WriteOpts, atomic_replace,
+    Dir, Expect, FsError, FsOp, ModeSpec, OwnerSpec, RealFs, StageTag, WriteOpts, atomic_replace,
+    stage,
 };
 
 fn exact_own(t: &tempfile::TempDir, bits: u32) -> WriteOpts {
@@ -141,10 +144,12 @@ fn preserve_keeps_a_supplementary_group_on_rewrite() {
     std::fs::write(&path, "old").unwrap();
     let primary = my_gid(t.path());
     let groups = rustix::process::getgroups().unwrap();
-    let Some(other) = groups.iter().map(|g| g.as_raw()).find(|g| *g != primary) else {
-        eprintln!("NOT RUN: no supplementary group to test with");
-        return;
-    };
+    // Review N4: a host without a supplementary group fails here instead of passing silently.
+    let other = groups
+        .iter()
+        .map(|g| g.as_raw())
+        .find(|g| *g != primary)
+        .expect("this real-kernel test needs an account with a supplementary group");
     rustix::fs::chown(&path, None, Some(rustix::fs::Gid::from_raw(other))).unwrap();
     let dir = Dir::open_user(&RealFs, t.path()).unwrap();
     atomic_replace(
@@ -157,5 +162,68 @@ fn preserve_keeps_a_supplementary_group_on_rewrite() {
     )
     .unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().gid(), other);
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+}
+
+/// Review B-m2: rewriting a setuid or setgid file with `Preserve` drops those bits.
+#[test]
+fn preserve_drops_setuid_and_setgid() {
+    for (before, after) in [(0o4755, 0o755), (0o2750, 0o750), (0o6700, 0o700)] {
+        let t = tmp();
+        let path = t.path().join("tool");
+        std::fs::write(&path, "old").unwrap();
+        chmod(&path, before);
+        assert_eq!(mode_of(&path), before, "the fixture needs the bits set");
+        let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+        atomic_replace(
+            &RealFs,
+            &dir,
+            c"tool",
+            b"new",
+            &WriteOpts::default(),
+            &Expect::Any,
+        )
+        .unwrap();
+        assert_eq!(mode_of(&path), after, "{before:o}");
+    }
+}
+
+/// Review B-m2: the explicit opt-in keeps the set-id bits of the existing target.
+#[test]
+fn preserve_including_set_id_keeps_them_when_asked() {
+    let t = tmp();
+    let path = t.path().join("tool");
+    std::fs::write(&path, "old").unwrap();
+    chmod(&path, 0o4755);
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let opts = WriteOpts {
+        mode: ModeSpec::PreserveIncludingSetId,
+        ..WriteOpts::default()
+    };
+    atomic_replace(&RealFs, &dir, c"tool", b"new", &opts, &Expect::Any).unwrap();
+    assert_eq!(mode_of(&path), 0o4755);
+}
+
+/// Review B-m3: a mode change of the target between `stage` and `commit` is seen under the
+/// lock, and the committed file takes the target's mode at commit time.
+#[test]
+fn preserve_reads_the_target_again_under_the_lock() {
+    let t = tmp();
+    let path = t.path().join("a.conf");
+    std::fs::write(&path, "old").unwrap();
+    chmod(&path, 0o644);
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let staged = stage(
+        &RealFs,
+        &dir,
+        c"a.conf",
+        b"new",
+        &WriteOpts::default(),
+        StageTag::Random,
+    )
+    .unwrap();
+    chmod(&path, 0o640);
+    staged.commit(&RealFs, &Expect::Any).unwrap();
+    assert_eq!(mode_of(&path), 0o640);
     assert_eq!(std::fs::read(&path).unwrap(), b"new");
 }

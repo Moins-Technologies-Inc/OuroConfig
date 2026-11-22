@@ -46,14 +46,14 @@ impl<'a, F: FsOps> DirLock<'a, F> {
             .openat2(dir.as_fd(), c".", DIR_FLAGS, Mode::empty(), BENEATH)
             .map_err(|e| map_io(dir.path().to_path_buf(), FsOp::Lock, e))?;
         let policy = dir.lock_policy();
-        let attempts = policy.attempts.max(1);
+        let attempts = policy.attempts().max(1);
         let mut attempt = 1;
         loop {
             match fs.flock(fd.as_fd(), FlockOperation::NonBlockingLockExclusive) {
                 Ok(()) => return Ok(Self { fs, dir, fd }),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempt < attempts => {
                     tracing::debug!(path = %dir.path().display(), attempt, "fs.lock_busy");
-                    std::thread::sleep(policy.backoff);
+                    std::thread::sleep(policy.backoff());
                     attempt += 1;
                 }
                 Err(error) => {

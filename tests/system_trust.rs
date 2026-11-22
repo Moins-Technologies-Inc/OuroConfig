@@ -473,11 +473,9 @@ fn child_system_trust_ignores_the_environment() {
 fn env_home_and_xdg_are_ignored() {
     let t = fixture();
     let host = uname_host();
-    assert_ne!(
-        host, "box1",
-        "the test needs OURO_HOST to differ from the node name"
-    );
-    for (name, n) in [(host.as_str(), 7), ("box1", 8)] {
+    // Review N3: an `OURO_HOST` value that differs from the node name on every host.
+    let other = if host == "box1" { "box2" } else { "box1" };
+    for (name, n) in [(host.as_str(), 7), (other, 8)] {
         let file = t.path().join(format!("etc/ouro/hosts/{name}.toml"));
         write(&file, &format!("[privileged]\nn = {n}\n"));
         chmod(&file, 0o644);
@@ -489,7 +487,7 @@ fn env_home_and_xdg_are_ignored() {
         "[privileged]\na = \"user\"\nn = 9\n",
     );
     write(
-        &home.join(".config/ouro/hosts/box1.toml"),
+        &home.join(format!(".config/ouro/hosts/{other}.toml")),
         "[privileged]\nn = 8\n",
     );
     write(
@@ -507,7 +505,7 @@ fn env_home_and_xdg_are_ignored() {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_RUNTIME_DIR", t.path().join("run"))
-        .env("OURO_HOST", "box1")
+        .env("OURO_HOST", other)
         .env("OURO_CONFIG__PRIVILEGED__A", "\"env\"")
         .env("OURO_CONFIG_DIR", home.join(".config/ouro"))
         .output()
@@ -519,4 +517,67 @@ fn env_home_and_xdg_are_ignored() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(stdout.contains("1 passed"), "{stdout}");
+}
+
+/// `etc/ouro/system.toml` names `layers.<kind> = "hardened"`; `usr/share/ouro/<kind>s` exists
+/// but holds no `hardened.toml`.
+fn named_layer_fixture(kind: &str, with_dir: bool) -> tempfile::TempDir {
+    let t = fixture();
+    let system = t.path().join("etc/ouro/system.toml");
+    write(&system, &format!("[layers]\n{kind} = \"hardened\"\n"));
+    chmod(&system, 0o644);
+    if with_dir {
+        std::fs::create_dir_all(t.path().join(format!("usr/share/ouro/{kind}s"))).unwrap();
+        for dir in ["usr", "usr/share", "usr/share/ouro"] {
+            chmod(&t.path().join(dir), 0o755);
+        }
+        chmod(&t.path().join(format!("usr/share/ouro/{kind}s")), 0o755);
+    }
+    t
+}
+
+/// Security review B-M4 (E16): a preset or profile that a System file names but that does not
+/// exist fails closed with a typed error naming it.
+#[test]
+fn a_named_but_missing_system_preset_or_profile_fails_closed() {
+    for (kind, layer) in [("profile", Layer::Profile), ("preset", Layer::Preset)] {
+        for with_dir in [true, false] {
+            let t = named_layer_fixture(kind, with_dir);
+            match open(t.path()) {
+                Err(ConfigError::MissingLayerTarget {
+                    layer: found,
+                    name,
+                    path,
+                    ..
+                }) => {
+                    assert_eq!(found, layer);
+                    assert_eq!(name, "hardened");
+                    assert_eq!(
+                        path,
+                        PathBuf::from(format!("/usr/share/ouro/{kind}s/hardened.toml"))
+                    );
+                }
+                Err(other) => panic!("{kind}: expected MissingLayerTarget, got {other:?}"),
+                Ok((_, warnings)) => panic!("{kind}: store opened, warnings {warnings:?}"),
+            }
+        }
+    }
+}
+
+/// The default preset (`moinstech`, named by nobody) stays optional in System trust.
+#[test]
+fn the_unnamed_default_preset_may_be_absent() {
+    let t = fixture();
+    let (_, warnings) = open(t.path()).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// Security review B-m7: every System-trust file open sets `O_NOCTTY`.
+#[test]
+fn system_trust_file_opens_set_o_noctty() {
+    let t = fixture();
+    let fs = RecFs::default();
+    open_as(&fs, t.path(), PRIV, None).unwrap();
+    assert!(fs.opens.borrow().len() >= 2, "{:?}", fs.opens.borrow());
+    assert_eq!(fs.opens_without_noctty(), []);
 }

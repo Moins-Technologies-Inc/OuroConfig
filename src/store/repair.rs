@@ -314,6 +314,11 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Whether `regenerated` only comments out (RED scaffolding).
+fn only_comments_out(_original: &str, _regenerated: &str, _refused: &[Refused]) -> bool {
+    true
+}
+
 fn c_name(bytes: &[u8], path: &Path) -> Result<CString, ConfigError> {
     CString::new(bytes).map_err(|_| ConfigError::InvalidKeyPath {
         raw: path.display().to_string(),
@@ -326,5 +331,44 @@ fn io_error(path: &Path, source: std::io::Error) -> ConfigError {
         op: "read",
         source,
         backtrace: DevBacktrace::capture(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Refused, only_comments_out};
+    use crate::key::KeyPath;
+
+    fn refused(raw: &str) -> Refused {
+        Refused {
+            key: KeyPath::parse(raw).unwrap(),
+            lines: Some((2, 2)),
+            reason: "bad".to_owned(),
+        }
+    }
+
+    /// Review N1: the final check refuses a regenerated file with a key the original did not
+    /// have, a changed value, or a refused key still active.
+    #[test]
+    fn the_regenerated_file_may_only_lose_keys() {
+        let original = "[lt]\nn = 1\nt = \"user\"\n";
+        let refused_n = [refused("lt.n")];
+        assert!(only_comments_out(
+            original,
+            "[lt]\n# ouro: invalid (bad): n = 1\nt = \"user\"\n",
+            &refused_n
+        ));
+        assert!(!only_comments_out(
+            original,
+            "[lt]\n# ouro: invalid (bad): n = 1\nt = \"user\"\nx = 1\n",
+            &refused_n
+        ));
+        assert!(!only_comments_out(
+            original,
+            "[lt]\n# ouro: invalid (bad): n = 1\nt = \"injected\"\n",
+            &refused_n
+        ));
+        assert!(!only_comments_out(original, original, &refused_n));
+        assert!(!only_comments_out(original, "[lt\n", &refused_n));
     }
 }

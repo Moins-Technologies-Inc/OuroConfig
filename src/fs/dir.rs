@@ -4,11 +4,11 @@ use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
 use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
 
 use super::error::{FsError, FsOp, FsUnsafeRule, map_io};
+use super::lock::{LockDir, LockPolicy};
 use super::ops::FsOps;
 use super::writer::ModeSpec;
 
@@ -95,33 +95,34 @@ impl Root {
     }
 }
 
-/// How long [`super::Staged::commit`], [`super::remove`] and [`super::discard_staged`] try to
-/// take the directory `flock` before failing with [`FsError::Lock`].
-///
-/// Each attempt is a non-blocking `flock(LOCK_EX | LOCK_NB)`, which changes nothing when it
-/// fails, so retrying it is idempotent (E15). Callers fill it from their own TOML settings.
+/// What [`Dir`] checked about the directory chain it opened (review B-M3), and so which lock
+/// its writes take (review B-M1).
 ///
 /// ```
-/// use ouro_config::fs::LockPolicy;
-/// let policy = LockPolicy::default();
-/// assert_eq!((policy.attempts, policy.backoff.as_millis()), (50, 20));
+/// use ouro_config::fs::{Dir, DirTrust, RealFs};
+/// let dir = Dir::open_user(&RealFs, &std::env::temp_dir())?;
+/// assert_eq!(dir.trust(), DirTrust::User);
+/// # Ok::<(), ouro_config::fs::FsError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LockPolicy {
-    /// Number of attempts (at least one is always made).
-    pub attempts: u32,
-    /// Pause between two attempts.
-    pub backoff: Duration,
+pub enum DirTrust {
+    /// [`Dir::open_beneath`]: nothing checked; writes through it are refused.
+    Unchecked,
+    /// [`Dir::open_user`] / [`Dir::create_user`]: a User-trust directory.
+    User,
+    /// [`Dir::open_trusted`]: every component checked for this trusted owner.
+    Trusted {
+        /// The trusted owner (0 in production).
+        owner: u32,
+    },
 }
 
-impl Default for LockPolicy {
-    /// 50 attempts, 20 ms apart: about one second in total.
-    fn default() -> Self {
-        Self {
-            attempts: 50,
-            backoff: Duration::from_millis(20),
-        }
-    }
+/// The kind of a [`Dir`], with the lock directory of a trusted one.
+#[derive(Debug, Clone)]
+pub(crate) enum DirKind {
+    Unchecked,
+    User,
+    Trusted(LockDir),
 }
 
 /// An open directory: the anchor of every staged write, removal and read-back.
@@ -132,6 +133,7 @@ pub struct Dir {
     fd: OwnedFd,
     path: PathBuf,
     lock: LockPolicy,
+    kind: DirKind,
 }
 
 impl Dir {
@@ -159,7 +161,20 @@ impl Dir {
             fd,
             path: rel.to_path_buf(),
             lock: LockPolicy::default(),
+            kind: DirKind::Unchecked,
         })
+    }
+
+    /// Open `rel` beneath `root` for a privileged write by the owner of `locks`.
+    pub fn open_trusted<F: FsOps>(
+        fs: &F,
+        root: &Root,
+        rel: &Path,
+        locks: &LockDir,
+    ) -> Result<Self, FsError> {
+        let mut dir = Self::open_beneath(fs, root, rel)?;
+        dir.kind = DirKind::Trusted(locks.clone());
+        Ok(dir)
     }
 
     /// Open the absolute user directory `abs` (User trust store writes under XDG directories).
@@ -188,6 +203,7 @@ impl Dir {
             fd,
             path: abs.to_path_buf(),
             lock: LockPolicy::default(),
+            kind: DirKind::User,
         })
     }
 
@@ -211,7 +227,7 @@ impl Dir {
         absolute_cstring(abs, FsOp::CreateDir)?;
         let bits = match mode {
             ModeSpec::Exact(bits) => bits & 0o7777,
-            ModeSpec::Preserve => DEFAULT_DIR_MODE,
+            ModeSpec::Preserve | ModeSpec::PreserveIncludingSetId => DEFAULT_DIR_MODE,
         };
         let mode = Mode::from_bits_truncate(bits);
         let err = |e| map_io(abs.to_path_buf(), FsOp::CreateDir, e);
@@ -282,6 +298,7 @@ impl Dir {
             fd: current,
             path: abs.to_path_buf(),
             lock: LockPolicy::default(),
+            kind: DirKind::User,
         })
     }
 
@@ -301,7 +318,7 @@ impl Dir {
     ///
     /// ```
     /// use ouro_config::fs::{Dir, LockPolicy, RealFs};
-    /// let policy = LockPolicy { attempts: 3, backoff: std::time::Duration::from_millis(5) };
+    /// let policy = LockPolicy::new(3, std::time::Duration::from_millis(5))?;
     /// let dir = Dir::open_user(&RealFs, &std::env::temp_dir())?.with_lock_policy(policy);
     /// assert_eq!(dir.lock_policy(), policy);
     /// # Ok::<(), ouro_config::fs::FsError>(())
@@ -318,6 +335,18 @@ impl Dir {
         self.lock
     }
 
+    /// What was checked about this directory's chain.
+    #[must_use]
+    pub fn trust(&self) -> DirTrust {
+        match &self.kind {
+            DirKind::Unchecked => DirTrust::Unchecked,
+            DirKind::User => DirTrust::User,
+            DirKind::Trusted(locks) => DirTrust::Trusted {
+                owner: locks.owner(),
+            },
+        }
+    }
+
     /// Duplicate the descriptor (shares the open file description; the directory lock is taken
     /// on a fresh descriptor instead, so duplicates never share it).
     pub(crate) fn try_clone(&self) -> Result<Self, FsError> {
@@ -329,6 +358,7 @@ impl Dir {
             fd,
             path: self.path.clone(),
             lock: self.lock,
+            kind: self.kind.clone(),
         })
     }
 }

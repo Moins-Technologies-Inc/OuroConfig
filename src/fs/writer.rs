@@ -31,6 +31,8 @@ pub(crate) const STAGE_SUFFIX: &[u8] = b".stage";
 pub enum ModeSpec {
     /// Keep the existing target's mode; a new file gets `0600` (U5), a new directory `0700`.
     Preserve,
+    /// Like [`ModeSpec::Preserve`], and keep the target's setuid and setgid bits too.
+    PreserveIncludingSetId,
     /// Exactly these mode bits (masked to `0o7777`), applied with `fchmod` (umask-proof).
     Exact(u32),
 }
@@ -431,7 +433,7 @@ fn fill_temp<F: FsOps>(
     let temp_path = join(dir, temp_name);
     let err = |op| move |e| map_io(join(dir, temp_name), op, e);
     fs.write_all(fd.as_fd(), bytes).map_err(err(FsOp::Write))?;
-    let target = if opts.mode == ModeSpec::Preserve || opts.owner == OwnerSpec::Preserve {
+    let target = if !matches!(opts.mode, ModeSpec::Exact(_)) || opts.owner == OwnerSpec::Preserve {
         fs.fstatat_nofollow(dir.as_fd(), name)
             .map_err(|e| map_io(join(dir, name), FsOp::Stat, e))?
             .filter(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
@@ -457,8 +459,10 @@ fn fill_temp<F: FsOps>(
     }
     let bits = match (opts.mode, &target) {
         (ModeSpec::Exact(bits), _) => bits & 0o7777,
-        (ModeSpec::Preserve, Some(existing)) => existing.st_mode & 0o7777,
-        (ModeSpec::Preserve, None) => NEW_FILE_MODE,
+        (ModeSpec::Preserve | ModeSpec::PreserveIncludingSetId, Some(existing)) => {
+            existing.st_mode & 0o7777
+        }
+        (ModeSpec::Preserve | ModeSpec::PreserveIncludingSetId, None) => NEW_FILE_MODE,
     };
     fs.fchmod(fd.as_fd(), Mode::from_bits_truncate(bits))
         .map_err(err(FsOp::Chmod))?;
