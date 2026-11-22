@@ -42,7 +42,12 @@ compile_error!("ouro-config supports Linux only (owner rule Q6)");
 // Review B-m9: `fixture-root` lets a caller pick the trusted uid of System trust and the root
 // of privileged writes. It exists for this crate's tests (debug builds); a release build of
 // any graph that enables it, through feature unification or otherwise, does not compile.
-#[cfg(all(feature = "fixture-root", not(debug_assertions)))]
+// Review R2-3: "release" means no debug assertions or a release-profile build (`build.rs`),
+// so forcing debug assertions on in the release profile does not lift the refusal.
+#[cfg(all(
+    feature = "fixture-root",
+    any(not(debug_assertions), ouro_config_release_profile)
+))]
 compile_error!(
     "ouro-config: the `fixture-root` feature is for tests only and is refused in release builds"
 );
