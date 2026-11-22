@@ -114,6 +114,9 @@ pub enum FsUnsafeRule {
     UncheckedDir,
     /// The temp file was replaced between `stage` and `commit` (review B-M3).
     TempReplaced,
+    /// A User-trust handle ([`super::Dir::open_user`], [`super::Dir::create_user`]) for the
+    /// effective uid 0: root writes go through [`super::Dir::open_trusted`] (review B2-m1).
+    RootUserDir,
 }
 
 impl fmt::Display for FsUnsafeRule {
@@ -138,6 +141,7 @@ impl fmt::Display for FsUnsafeRule {
             }
             Self::UncheckedDir => "write through an unchecked directory handle refused",
             Self::TempReplaced => "the staged temp file was replaced before the commit",
+            Self::RootUserDir => "a user directory handle for root refused; use open_trusted",
         };
         f.write_str(msg)
     }

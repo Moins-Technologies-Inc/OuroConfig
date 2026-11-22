@@ -108,32 +108,10 @@ fn the_user_lock_file_is_owned_by_the_user_and_private() {
     assert_eq!(mode_of(&lock) & 0o077, 0, "{:o}", mode_of(&lock));
 }
 
-#[test]
-fn a_user_lock_file_that_others_can_open_is_refused() {
-    let t = tmp();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(t.path().join(USER_LOCK_FILE))
-        .unwrap();
-    chmod(&t.path().join(USER_LOCK_FILE), 0o644);
-    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
-    let result = atomic_replace(
-        &RealFs,
-        &dir,
-        c"a.toml",
-        b"x",
-        &WriteOpts::default(),
-        &Expect::Absent,
-    );
-    assert_eq!(
-        unsafe_rule(result),
-        (FsOp::Lock, FsUnsafeRule::OpenToOthers { mode: 0o644 })
-    );
-    assert!(names(t.path()).is_empty(), "{:?}", names(t.path()));
-}
-
+/// Review R2-2: the round-2 RED version of this test (`atomic_replace`) is restored beside
+/// `remove`. Round 2 had replaced it with `remove` only, because the fake owner was keyed by
+/// descriptor number and `stage` keeps a duplicate of the directory descriptor, so the
+/// commit saw the real owner; the fake now follows the inode.
 #[test]
 fn a_user_directory_owned_by_another_uid_is_not_locked() {
     let t = tmp();
@@ -141,14 +119,58 @@ fn a_user_directory_owned_by_another_uid_is_not_locked() {
     let last = t.path().file_name().unwrap().to_str().unwrap();
     *fs.fake_owner.borrow_mut() = Some((std::ffi::CString::new(last).unwrap(), 4242));
     let dir = Dir::open_user(&fs, t.path()).unwrap();
-    std::fs::write(t.path().join("a.toml"), "x").unwrap();
-    let result = remove(&fs, &dir, c"a.toml", &Expect::Any);
+    let result = atomic_replace(
+        &fs,
+        &dir,
+        c"a.toml",
+        b"x",
+        &WriteOpts::default(),
+        &Expect::Absent,
+    );
+    assert_eq!(
+        unsafe_rule(result).1,
+        FsUnsafeRule::UntrustedOwner { uid: 4242 }
+    );
+    assert!(!t.path().join("a.toml").exists());
+    assert!(names(t.path()).is_empty(), "{:?}", names(t.path()));
+    std::fs::write(t.path().join("b.toml"), "x").unwrap();
+    let result = remove(&fs, &dir, c"b.toml", &Expect::Any);
+    assert_eq!(
+        unsafe_rule(result).1,
+        FsUnsafeRule::UntrustedOwner { uid: 4242 }
+    );
+    assert!(t.path().join("b.toml").exists());
+    assert!(!t.path().join(USER_LOCK_FILE).exists());
+}
+
+/// Review R2-2: the commit path itself checks the owner under the lock. The directory is
+/// reported as another uid's only after `stage`, through every descriptor of its inode.
+#[test]
+fn a_user_directory_that_changes_owner_after_stage_is_refused_at_commit() {
+    let t = tmp();
+    let fs = RecFs::default();
+    let dir = Dir::open_user(&fs, t.path()).unwrap();
+    let staged = stage(
+        &fs,
+        &dir,
+        c"a.toml",
+        b"x",
+        &WriteOpts::default(),
+        StageTag::Random,
+    )
+    .unwrap();
+    fs.fake_owner_of(t.path(), 4242);
+    let result = staged.commit(&fs, &Expect::Absent);
     assert_eq!(
         unsafe_rule(result),
         (FsOp::Lock, FsUnsafeRule::UntrustedOwner { uid: 4242 })
     );
-    assert!(t.path().join("a.toml").exists());
-    assert!(!t.path().join(USER_LOCK_FILE).exists());
+    assert!(!t.path().join("a.toml").exists());
+    let left: Vec<String> = names(t.path())
+        .into_iter()
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]
@@ -271,6 +293,32 @@ fn the_lock_dir_is_created_private_beneath_the_root() {
 #[test]
 fn a_lock_dir_that_others_can_write_is_refused() {
     for mode in [0o777, 0o1777, 0o770] {
+        let t = tmp();
+        std::fs::create_dir_all(t.path().join("run/ouro/fs-locks")).unwrap();
+        for d in ["", "run", "run/ouro"] {
+            chmod(&t.path().join(d), 0o755);
+        }
+        chmod(&t.path().join("run/ouro/fs-locks"), mode);
+        let root = Root::fixture(&RealFs, t.path()).unwrap();
+        let result = LockDir::open(
+            &RealFs,
+            &root,
+            Path::new("run/ouro/fs-locks"),
+            my_uid(t.path()),
+        );
+        assert_eq!(
+            unsafe_rule(result),
+            (FsOp::OpenDir, FsUnsafeRule::OpenToOthers { mode }),
+            "mode {mode:o}"
+        );
+    }
+}
+
+/// Security review n1: an existing lock directory must be private (`0700`), like a created
+/// one; others could otherwise list which directories the helper wrote.
+#[test]
+fn an_existing_lock_dir_that_others_can_list_is_refused() {
+    for mode in [0o755, 0o750, 0o711, 0o701] {
         let t = tmp();
         std::fs::create_dir_all(t.path().join("run/ouro/fs-locks")).unwrap();
         for d in ["", "run", "run/ouro"] {

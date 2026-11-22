@@ -227,3 +227,41 @@ fn preserve_reads_the_target_again_under_the_lock() {
     assert_eq!(mode_of(&path), 0o640);
     assert_eq!(std::fs::read(&path).unwrap(), b"new");
 }
+
+/// Security review n3: when the target vanishes between `stage` and `commit` under
+/// `OwnerSpec::Preserve`, the new file belongs to the writer, as every new file does, and not
+/// to the owner the vanished target had. Real kernel; needs a supplementary group.
+#[test]
+fn preserve_gives_a_target_that_vanished_before_the_commit_to_the_writer() {
+    let t = tmp();
+    let path = t.path().join("a");
+    std::fs::write(&path, "old").unwrap();
+    chmod(&path, 0o640);
+    let primary = my_gid(t.path());
+    let other = rustix::process::getgroups()
+        .unwrap()
+        .iter()
+        .map(|g| g.as_raw())
+        .find(|g| *g != primary)
+        .expect("this real-kernel test needs an account with a supplementary group");
+    rustix::fs::chown(&path, None, Some(rustix::fs::Gid::from_raw(other))).unwrap();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let staged = stage(
+        &RealFs,
+        &dir,
+        c"a",
+        b"new",
+        &WriteOpts::default(),
+        StageTag::Random,
+    )
+    .unwrap();
+    let temp = t.path().join(staged.temp_name().to_str().unwrap());
+    assert_eq!(std::fs::metadata(&temp).unwrap().gid(), other, "staged with the old group");
+    std::fs::remove_file(&path).unwrap();
+    staged.commit(&RealFs, &Expect::Absent).unwrap();
+    let meta = std::fs::metadata(&path).unwrap();
+    assert_eq!(meta.uid(), my_uid(t.path()));
+    assert_eq!(meta.gid(), primary, "the group a new file gets in this directory");
+    assert_eq!(mode_of(&path), 0o600);
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+}

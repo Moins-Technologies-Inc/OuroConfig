@@ -1,0 +1,210 @@
+//! User-trust directories (review round 3: R2-1, B2-m1, n2).
+//!
+//! - B2-m1: a User-trust handle is refused for the effective uid 0 (root writes go through
+//!   `Dir::open_trusted`), and nothing is written into a user directory that others can write.
+//! - R2-1: a lock file `.ouro.lock` of the effective uid that is open to others or hard-linked
+//!   is replaced by a private one under a safe repair; one that someone holds, or that is not
+//!   a regular file of the effective uid, is refused with an error naming the file.
+//! - n2: a `.ouro.lock` that is a directory is "not a regular file", not an `EISDIR` lock error.
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "test code"
+)]
+
+mod common;
+
+use std::os::fd::AsFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+use common::{RecFs, USER_LOCK_FILE, chmod, mode_of, names, tmp};
+use ouro_config::fs::{
+    Dir, Expect, FlockOperation, FsError, FsOp, FsOps, FsUnsafeRule, ModeSpec, RealFs, WriteOpts,
+    atomic_replace, remove, stage,
+};
+
+fn unsafe_parts(result: Result<impl std::fmt::Debug, FsError>) -> (PathBuf, FsOp, FsUnsafeRule) {
+    match result {
+        Err(FsError::Unsafe { path, op, rule }) => (path, op, rule),
+        other => panic!("expected FsError::Unsafe, got {other:?}"),
+    }
+}
+
+fn write_a(dir: &Dir) -> Result<ouro_config::fs::Committed, FsError> {
+    atomic_replace(
+        &RealFs,
+        dir,
+        c"a.toml",
+        b"a = 1\n",
+        &WriteOpts::default(),
+        &Expect::Any,
+    )
+}
+
+/// A private lock file `.ouro.lock` in `dir`, then `mode`.
+fn lock_file_with_mode(dir: &Path, mode: u32) -> PathBuf {
+    let lock = dir.join(USER_LOCK_FILE);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lock)
+        .unwrap();
+    chmod(&lock, mode);
+    lock
+}
+
+#[test]
+fn user_directory_handles_are_refused_for_root() {
+    let t = tmp();
+    let fs = RecFs::default();
+    fs.fake_euid.set(Some(0));
+    let (path, op, rule) = unsafe_parts(Dir::open_user(&fs, t.path()));
+    assert_eq!(
+        (path.as_path(), op, rule),
+        (t.path(), FsOp::OpenDir, FsUnsafeRule::RootUserDir)
+    );
+    let target = t.path().join("a/b");
+    let (_, op, rule) = unsafe_parts(Dir::create_user(&fs, &target, ModeSpec::Exact(0o700)));
+    assert_eq!((op, rule), (FsOp::CreateDir, FsUnsafeRule::RootUserDir));
+    assert!(!t.path().join("a").exists(), "nothing may be created for root");
+}
+
+#[test]
+fn nothing_is_written_into_a_user_directory_that_others_can_write() {
+    for mode in [0o777, 0o775, 0o757, 0o770, 0o1777, 0o1770] {
+        let t = tmp();
+        std::fs::write(t.path().join("old.toml"), "x").unwrap();
+        chmod(t.path(), mode);
+        let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+        let staged = stage(
+            &RealFs,
+            &dir,
+            c"a.toml",
+            b"x",
+            &WriteOpts::default(),
+            ouro_config::fs::StageTag::Random,
+        );
+        let (path, op, rule) = unsafe_parts(staged);
+        assert_eq!(
+            (path.as_path(), op, rule),
+            (
+                t.path(),
+                FsOp::OpenTemp,
+                FsUnsafeRule::OpenToOthers { mode }
+            ),
+            "mode {mode:o}"
+        );
+        let (_, op, rule) = unsafe_parts(remove(&RealFs, &dir, c"old.toml", &Expect::Any));
+        assert_eq!(
+            (op, rule),
+            (FsOp::Unlink, FsUnsafeRule::OpenToOthers { mode }),
+            "mode {mode:o}"
+        );
+        assert!(t.path().join("old.toml").exists());
+        assert!(!t.path().join(USER_LOCK_FILE).exists(), "mode {mode:o}");
+        assert_eq!(names(t.path()), ["old.toml"], "mode {mode:o}");
+        chmod(t.path(), 0o700);
+    }
+}
+
+#[test]
+fn a_private_directory_that_others_can_enter_is_still_written() {
+    let t = tmp();
+    chmod(t.path(), 0o755);
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    write_a(&dir).unwrap();
+    assert_eq!(names(t.path()), ["a.toml"]);
+}
+
+#[test]
+fn a_lock_file_that_became_readable_by_others_is_repaired() {
+    let t = tmp();
+    let lock = lock_file_with_mode(t.path(), 0o644);
+    let before = std::fs::metadata(&lock).unwrap().ino();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    write_a(&dir).unwrap();
+    assert_eq!(std::fs::read(t.path().join("a.toml")).unwrap(), b"a = 1\n");
+    let meta = std::fs::symlink_metadata(&lock).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(mode_of(&lock) & 0o077, 0, "{:o}", mode_of(&lock));
+    assert_eq!(meta.nlink(), 1);
+    assert_ne!(meta.ino(), before, "the readable inode is replaced, not reused");
+    // Later writes use the repaired lock file as it is.
+    write_a(&dir).unwrap();
+    assert_eq!(std::fs::metadata(&lock).unwrap().ino(), meta.ino());
+}
+
+#[test]
+fn a_hard_linked_lock_file_is_repaired_and_the_other_link_is_kept() {
+    let t = tmp();
+    let lock = lock_file_with_mode(t.path(), 0o600);
+    std::fs::create_dir(t.path().join("backup")).unwrap();
+    let other = t.path().join("backup").join(USER_LOCK_FILE);
+    std::fs::hard_link(&lock, &other).unwrap();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    write_a(&dir).unwrap();
+    let meta = std::fs::symlink_metadata(&lock).unwrap();
+    assert_eq!(meta.nlink(), 1);
+    assert_eq!(mode_of(&lock) & 0o077, 0);
+    let kept = std::fs::symlink_metadata(&other).unwrap();
+    assert_eq!(kept.nlink(), 1, "the backup keeps its own link");
+    assert_ne!(kept.ino(), meta.ino());
+}
+
+#[test]
+fn a_bad_lock_file_that_someone_holds_is_refused_and_named() {
+    let t = tmp();
+    let lock = lock_file_with_mode(t.path(), 0o644);
+    let holder = std::fs::File::open(&lock).unwrap();
+    RealFs
+        .flock(holder.as_fd(), FlockOperation::LockExclusive)
+        .unwrap();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let (path, op, rule) = unsafe_parts(write_a(&dir));
+    assert_eq!(
+        (path, op, rule),
+        (lock.clone(), FsOp::Lock, FsUnsafeRule::OpenToOthers { mode: 0o644 })
+    );
+    assert!(!t.path().join("a.toml").exists());
+    assert_eq!(mode_of(&lock), 0o644, "a held lock file is left alone");
+}
+
+#[test]
+fn a_symlinked_lock_file_is_refused_and_never_followed() {
+    let t = tmp();
+    let elsewhere = t.path().join("elsewhere");
+    symlink(&elsewhere, t.path().join(USER_LOCK_FILE)).unwrap();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let (path, op, rule) = unsafe_parts(write_a(&dir));
+    assert_eq!(
+        (path, op, rule),
+        (
+            t.path().join(USER_LOCK_FILE),
+            FsOp::Lock,
+            FsUnsafeRule::SymlinkOrMagicLink
+        )
+    );
+    assert!(!elsewhere.exists());
+    assert!(!t.path().join("a.toml").exists());
+}
+
+/// Security review n2.
+#[test]
+fn a_lock_file_that_is_a_directory_is_not_a_regular_file() {
+    let t = tmp();
+    std::fs::create_dir(t.path().join(USER_LOCK_FILE)).unwrap();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let (path, op, rule) = unsafe_parts(write_a(&dir));
+    assert_eq!(
+        (path, op, rule),
+        (
+            t.path().join(USER_LOCK_FILE),
+            FsOp::Lock,
+            FsUnsafeRule::NotRegularFile
+        )
+    );
+    assert!(t.path().join(USER_LOCK_FILE).is_dir());
+}

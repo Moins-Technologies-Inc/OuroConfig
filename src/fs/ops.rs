@@ -75,6 +75,13 @@ pub trait FsOps {
     fn fstat(&self, fd: BorrowedFd<'_>) -> io::Result<Stat> {
         rustix::fs::fstat(fd).map_err(io::Error::from)
     }
+
+    /// The effective uid the ownership rules check against: User-trust directories and
+    /// their lock files, the stray sweep, [`super::OwnerSpec::Preserve`] of
+    /// [`super::discard_staged`].
+    fn geteuid(&self) -> u32 {
+        rustix::process::geteuid().as_raw()
+    }
 }
 
 /// Production [`FsOps`] backed by safe `rustix` syscalls (no `unsafe`, E14).

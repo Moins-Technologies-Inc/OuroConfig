@@ -94,6 +94,9 @@ pub struct RecFs {
     /// Report this owner uid from `fstat` for descriptors opened by this final name.
     pub fake_owner: RefCell<Option<(CString, u32)>>,
     faked_fds: RefCell<HashMap<RawFd, u32>>,
+    faked_inodes: RefCell<HashMap<(u64, u64), u32>>,
+    /// Report this effective uid from `geteuid`.
+    pub fake_euid: Cell<Option<u32>>,
     /// Report this `(uid, gid)` from `fstatat_nofollow` for this name.
     pub fake_ids: RefCell<Option<(CString, u32, u32)>>,
     /// Every `fchown` request, as `(uid, gid)`.
@@ -120,6 +123,15 @@ impl RecFs {
             })
             .cloned()
             .collect()
+    }
+
+    /// Report `uid` as the owner of the inode at `path` from every later `fstat` of any
+    /// descriptor of it (duplicates included), from now on.
+    pub fn fake_owner_of(&self, path: &Path, uid: u32) {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        self.faked_inodes
+            .borrow_mut()
+            .insert((meta.dev(), meta.ino()), uid);
     }
 
     /// Number of calls of operation `op` so far.
@@ -245,6 +257,12 @@ impl FsOps for RecFs {
         if let Some(uid) = self.faked_fds.borrow().get(&fd.as_raw_fd()) {
             stat.st_uid = *uid;
         }
+        if let Some(uid) = self.faked_inodes.borrow().get(&(stat.st_dev, stat.st_ino)) {
+            stat.st_uid = *uid;
+        }
         Ok(stat)
+    }
+    fn geteuid(&self) -> u32 {
+        self.fake_euid.get().unwrap_or_else(|| RealFs.geteuid())
     }
 }
