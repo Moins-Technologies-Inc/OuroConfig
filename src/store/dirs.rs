@@ -58,7 +58,7 @@ impl ConfigDirs {
             .map(|r| r.join("ouro"));
         let hostname = get("OURO_HOST")
             .and_then(|h| h.into_string().ok())
-            .or_else(uname_hostname)
+            .or_else(crate::trust::uname_hostname)
             .map(|h| h.to_ascii_lowercase());
         let mut env: Vec<(String, String)> = std::env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
@@ -67,8 +67,8 @@ impl ConfigDirs {
         env.sort();
         Self {
             config_dir,
-            share_dir: PathBuf::from("/usr/share/ouro"),
-            etc_dir: PathBuf::from("/etc/ouro"),
+            share_dir: PathBuf::from(crate::trust::SHARE_OURO),
+            etc_dir: PathBuf::from(crate::trust::ETC_OURO),
             runtime_dir,
             hostname,
             env,
@@ -90,15 +90,6 @@ impl ConfigDirs {
             overrides: Vec::new(),
         }
     }
-}
-
-/// The `uname` node name, if it is UTF-8.
-pub(crate) fn uname_hostname() -> Option<String> {
-    rustix::system::uname()
-        .nodename()
-        .to_str()
-        .ok()
-        .map(str::to_owned)
 }
 
 /// `[a-z0-9][a-z0-9.-]{0,63}` without `..` (the host name becomes a file name).

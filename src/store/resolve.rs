@@ -149,13 +149,18 @@ pub(crate) fn resolve(
                 }
                 Err(LoadError::Invalid(errors)) => {
                     for error in errors {
-                        let Some(winner) = merged.provenance.get(&error.key).and_then(|p| p.last())
-                        else {
-                            return Err(defaults_bug(&error.key, &error.to_string()));
-                        };
+                        let blamed = invalid_culprits(&merged, &error.key);
+                        if blamed.is_empty() {
+                            return Err(ConfigError::Defaults {
+                                namespace: info.namespace,
+                                message: error.to_string(),
+                            });
+                        }
                         let reason = error.kind.to_string();
-                        let (input, key) = (winner.input, error.key.clone());
-                        ctx.refuse(input, &key, reason, Kind::Invalid(error))?;
+                        for (input, key) in blamed {
+                            let kind = Kind::Invalid(error.clone());
+                            ctx.refuse(input, &key, reason.clone(), kind)?;
+                        }
                     }
                     refused_any = true;
                     break;
@@ -177,6 +182,35 @@ pub(crate) fn resolve(
             });
         }
     }
+}
+
+/// The `(input, leaf)` pairs to refuse for a validation error on `key`.
+///
+/// A leaf key is blamed on its winning input. A table-typed field (`check =` on a map) has no
+/// provenance of its own: the error is attributed to the highest input that contributes any
+/// leaf below it, and every leaf it won is refused, so the lower layers' table applies (review
+/// M3). Empty when only the compiled defaults contribute: their own `check` fails.
+fn invalid_culprits(merged: &Merged, key: &KeyPath) -> Vec<(usize, KeyPath)> {
+    if let Some(winner) = merged.provenance.get(key).and_then(|p| p.last()) {
+        return vec![(winner.input, key.clone())];
+    }
+    let below: Vec<(usize, &KeyPath)> = merged
+        .provenance
+        .iter()
+        .filter(|(leaf, _)| leaf.starts_with(key))
+        .filter_map(|(leaf, provs)| provs.last().map(|p| (p.input, leaf)))
+        .collect();
+    let Some(top) = below.iter().map(|(input, _)| *input).max() else {
+        return Vec::new();
+    };
+    if top == 0 {
+        return Vec::new();
+    }
+    below
+        .into_iter()
+        .filter(|(input, _)| *input == top)
+        .map(|(input, leaf)| (input, leaf.clone()))
+        .collect()
 }
 
 /// The winning non-default values of `info`'s namespace that fail to load on top of the

@@ -1,16 +1,20 @@
 //! Confirmed repair of a broken User-trust layer file (owner rule D5, E16).
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
+use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::layers::LayerFile;
+use toml_edit::{InlineTable, Item, TableLike, Value};
+
+use super::layers::{LayerFile, Refused, line_col, walk};
 use super::{RepairOutcome, RepairPlan, Trust, WritableLayer};
 use crate::DevBacktrace;
 use crate::error::ConfigError;
 use crate::fs::{Dir, Expect, FsOps, ModeSpec, WriteOpts, atomic_replace, fingerprint};
-use crate::key::Layer;
+use crate::key::{KeyPath, Layer};
 
 /// Plan, confirm and apply the repair of `layer` among `files`.
 pub(crate) fn repair<F: FsOps>(
@@ -98,7 +102,10 @@ pub(crate) fn repair<F: FsOps>(
 }
 
 /// The regenerated content: a header for an unparseable file (defaults apply), otherwise the
-/// original bytes with every refused key's lines commented out.
+/// original bytes with every refused key's lines commented out. A refused key inside a
+/// one-line inline table that also holds valid keys keeps those siblings: the original line is
+/// commented out and followed by the same line with only the refused entries removed (review
+/// m1, acceptance 15).
 fn regenerate(file: &LayerFile, backup_name: &str, now: u64) -> String {
     if let Some(reason) = &file.syntax {
         return format!(
@@ -108,24 +115,187 @@ fn regenerate(file: &LayerFile, backup_name: &str, now: u64) -> String {
         );
     }
     let text = String::from_utf8_lossy(&file.bytes);
+    let edits = inline_edits(&text, &file.invalid);
     let mut out = String::with_capacity(text.len() + 64);
     for (index, line) in text.split_inclusive('\n').enumerate() {
         let number = u32::try_from(index).unwrap_or(u32::MAX).saturating_add(1);
+        if let Some(edit) = edits.iter().find(|e| e.lines.contains(&number)) {
+            push_commented(&mut out, &edit.reasons, line);
+            if number == edit.lines.end.saturating_sub(1) {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&edit.replacement);
+            }
+            continue;
+        }
         let refused = file.invalid.iter().find(|r| {
             r.lines
                 .is_some_and(|(first, last)| (first..=last).contains(&number))
         });
         match refused {
-            Some(refused) => {
-                out.push_str("# ouro: invalid (");
-                out.push_str(&one_line(&refused.reason).replace("): ", ") "));
-                out.push_str("): ");
-                out.push_str(line);
-            }
+            Some(refused) => push_commented(&mut out, &one_line(&refused.reason), line),
             None => out.push_str(line),
         }
     }
     out
+}
+
+/// `# ouro: invalid (<reason>): <line>`.
+fn push_commented(out: &mut String, reason: &str, line: &str) {
+    out.push_str("# ouro: invalid (");
+    out.push_str(&reason.replace("): ", ") "));
+    out.push_str("): ");
+    out.push_str(line);
+}
+
+/// A key-value line whose inline table loses its refused entries.
+struct InlineEdit {
+    /// Lines (1-based, end exclusive) the original key-value occupies.
+    lines: Range<u32>,
+    /// Those lines with the refused entries removed from the inline table.
+    replacement: String,
+    /// The refused entries and why, on one line.
+    reasons: String,
+}
+
+/// The edits for refused keys that sit inside an inline table beside valid keys.
+fn inline_edits(text: &str, refused: &[Refused]) -> Vec<InlineEdit> {
+    let Ok(spanned) = toml_edit::Document::parse(text.to_owned()) else {
+        return Vec::new();
+    };
+    let mut groups: BTreeMap<Vec<String>, Vec<&Refused>> = BTreeMap::new();
+    for entry in refused {
+        let segments = entry.key.segments();
+        if let Some(root) =
+            inline_root(spanned.as_table(), segments).and_then(|n| segments.get(..n))
+        {
+            groups.entry(root.to_vec()).or_default().push(entry);
+        }
+    }
+    let mut planned = Vec::new();
+    for (root, entries) in groups {
+        let Some(item) = item_at(spanned.as_table(), &root) else {
+            continue;
+        };
+        let (Some(span), Some(table)) = (item.span(), item.as_table_like()) else {
+            continue;
+        };
+        let mut leaves = Vec::new();
+        walk(
+            table,
+            &KeyPath::from_segments(root.iter().cloned()),
+            None,
+            &mut leaves,
+        );
+        if leaves
+            .iter()
+            .all(|l| entries.iter().any(|e| e.key == l.key))
+        {
+            continue;
+        }
+        planned.push((root, entries, span));
+    }
+    let mut doc = spanned.into_mut();
+    let mut edits = Vec::new();
+    for (root, entries, span) in planned {
+        let Some(table) = inline_at_mut(doc.as_table_mut(), &root) else {
+            continue;
+        };
+        // The whitespace before `}` sits on the last entry; keep it when that entry goes.
+        let tail = table
+            .iter()
+            .last()
+            .and_then(|(_, v)| v.decor().suffix().cloned());
+        for entry in &entries {
+            if let Some(rel) = entry.key.segments().get(root.len()..) {
+                remove_at(table, rel);
+            }
+        }
+        if let (Some(tail), Some((_, last))) = (tail, table.iter_mut().last()) {
+            last.decor_mut().set_suffix(tail);
+        }
+        let mut value = Value::InlineTable(table.clone());
+        value.decor_mut().clear();
+        if let Some(edit) = render(text, span, &value.to_string(), &entries) {
+            edits.push(edit);
+        }
+    }
+    edits
+}
+
+/// The original lines around `span` with the value at `span` replaced by `value`.
+fn render(text: &str, span: Range<usize>, value: &str, entries: &[&Refused]) -> Option<InlineEdit> {
+    let start = text.get(..span.start)?.rfind('\n').map_or(0, |i| i + 1);
+    let end = text
+        .get(span.end..)?
+        .find('\n')
+        .map_or(text.len(), |i| span.end + i + 1);
+    let replacement = format!(
+        "{}{value}{}",
+        text.get(start..span.start)?,
+        text.get(span.end..end)?
+    );
+    let first = line_col(text, start).0;
+    let last = line_col(text, end.saturating_sub(1).max(start)).0;
+    let reasons = entries
+        .iter()
+        .map(|e| format!("{}: {}", e.key, one_line(&e.reason)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(InlineEdit {
+        lines: first..last.saturating_add(1),
+        replacement,
+        reasons,
+    })
+}
+
+/// Number of leading segments of `key` up to and including the first inline-table value.
+fn inline_root(table: &dyn TableLike, key: &[String]) -> Option<usize> {
+    let mut current = table;
+    for (index, segment) in key.iter().enumerate() {
+        let item = current.get(segment)?;
+        if item.as_value().is_some_and(Value::is_inline_table) {
+            return Some(index + 1);
+        }
+        current = item.as_table_like()?;
+    }
+    None
+}
+
+/// The item at `path` below `table`.
+fn item_at<'a>(table: &'a dyn TableLike, path: &[String]) -> Option<&'a Item> {
+    let (first, rest) = path.split_first()?;
+    let mut item = table.get(first)?;
+    for segment in rest {
+        item = item.as_table_like()?.get(segment)?;
+    }
+    Some(item)
+}
+
+/// The inline table at `path` below `table`, for editing.
+fn inline_at_mut<'a>(table: &'a mut dyn TableLike, path: &[String]) -> Option<&'a mut InlineTable> {
+    let (last, parents) = path.split_last()?;
+    let mut current = table;
+    for segment in parents {
+        current = current.get_mut(segment)?.as_table_like_mut()?;
+    }
+    current.get_mut(last)?.as_value_mut()?.as_inline_table_mut()
+}
+
+/// Remove the entry at the relative path `rel` from `table` (nested inline tables allowed).
+fn remove_at(table: &mut InlineTable, rel: &[String]) {
+    match rel {
+        [] => {}
+        [last] => {
+            table.remove(last);
+        }
+        [first, rest @ ..] => {
+            if let Some(inner) = table.get_mut(first).and_then(Value::as_inline_table_mut) {
+                remove_at(inner, rest);
+            }
+        }
+    }
 }
 
 /// One line per problem.

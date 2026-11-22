@@ -216,7 +216,8 @@ fn read_first<const N: usize>(
     input
 }
 
-/// Read a regular file of at most `cap` bytes (symlinks are followed: dot-files deploys them).
+/// Read a regular file of at most `cap` bytes (symlinks are followed: dot-files deploys them);
+/// anything else is refused before it is opened.
 fn read_capped(
     layer: Layer,
     path: &Path,
@@ -232,7 +233,14 @@ fn read_capped(
         });
         None
     };
-    let file = match std::fs::File::open(path) {
+    // Refuse a FIFO, socket or device before opening it (opening a FIFO blocks), then open
+    // non-blocking anyway in case the path is swapped in between (review m2).
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => return unreadable("not a regular file".to_owned()),
+        Ok(_) => {}
+        Err(error) => return unreadable(error.to_string()),
+    }
+    let file = match crate::fs::open_nonblocking(path) {
         Ok(file) => file,
         Err(error) => return unreadable(error.to_string()),
     };

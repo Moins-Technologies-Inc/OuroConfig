@@ -36,3 +36,5 @@ pub use writer::{
 
 #[cfg(feature = "store")]
 pub(crate) use dir::{BENEATH, DIR_FLAGS};
+#[cfg(feature = "store")]
+pub(crate) use ops::open_nonblocking;

@@ -20,6 +20,21 @@ use crate::store::layers::{Bootstrap, LayerInput, parse_leaves};
 /// Fixed System-trust size cap (the bootstrap key `config.max_file_bytes` is not honoured).
 pub(crate) const SYSTEM_FILE_CAP: u64 = 1024 * 1024;
 
+/// System configuration directory (System trust; the host-layer fallback of User trust).
+pub(crate) const ETC_OURO: &str = "/etc/ouro";
+
+/// Packaged presets and profiles.
+pub(crate) const SHARE_OURO: &str = "/usr/share/ouro";
+
+/// The lowercase `uname` node name, if it is UTF-8 (the host layer's name in both trusts).
+pub(crate) fn uname_hostname() -> Option<String> {
+    rustix::system::uname()
+        .nodename()
+        .to_str()
+        .ok()
+        .map(str::to_ascii_lowercase)
+}
+
 /// The layout System trust reads from: the system root `/` with trusted uid 0, or (feature
 /// `fixture-root`, tests only) a fixture directory with a chosen trusted uid.
 ///
@@ -69,7 +84,8 @@ impl SystemRoot {
         })
     }
 
-    /// Use `hostname` (raw, still validated) instead of `uname`. Feature `fixture-root` only.
+    /// Use `hostname` (lowercased, then validated) instead of `uname`. Feature `fixture-root`
+    /// only.
     #[cfg(feature = "fixture-root")]
     #[must_use]
     pub fn with_hostname(mut self, hostname: Option<&str>) -> Self {
@@ -85,11 +101,12 @@ impl SystemRoot {
         self
     }
 
-    /// The host name to use, before validation.
+    /// The host name to use, lowercased like User trust does (CORE-003 section 1), before
+    /// validation.
     pub(crate) fn raw_hostname(&self) -> Option<String> {
         match &self.hostname {
-            HostSource::Uname => crate::store::dirs::uname_hostname(),
-            HostSource::Fixed(name) => name.clone(),
+            HostSource::Uname => uname_hostname(),
+            HostSource::Fixed(name) => name.as_deref().map(str::to_ascii_lowercase),
         }
     }
 }
