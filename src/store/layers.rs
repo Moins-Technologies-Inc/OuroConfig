@@ -214,6 +214,8 @@ pub(crate) fn single_value(source: Source, key: KeyPath, raw: &str) -> LayerInpu
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Bootstrap {
     pub(crate) preset: String,
+    /// Whether a file named the preset (`layers.preset`), rather than the default applying.
+    pub(crate) preset_named: bool,
     pub(crate) profile: Option<String>,
     pub(crate) env_overrides: bool,
     pub(crate) strict: bool,
@@ -232,9 +234,9 @@ impl Bootstrap {
         }
         let text = |k: &str| found.get(k).and_then(|i| i.as_str()).map(str::to_owned);
         let flag = |k: &str, default| found.get(k).and_then(|i| i.as_bool()).unwrap_or(default);
-        let preset = text("layers.preset")
-            .filter(|p| valid_layer_name(p))
-            .unwrap_or_else(|| String::from("moinstech"));
+        let named = text("layers.preset").filter(|p| valid_layer_name(p));
+        let preset_named = named.is_some();
+        let preset = named.unwrap_or_else(|| String::from("moinstech"));
         let profile = text("layers.profile").filter(|p| valid_layer_name(p));
         let max_file_bytes = found
             .get("config.max_file_bytes")
@@ -244,6 +246,7 @@ impl Bootstrap {
             .unwrap_or(1_048_576);
         Self {
             preset,
+            preset_named,
             profile,
             env_overrides: flag("config.env_overrides", true),
             strict: flag("config.strict", false),

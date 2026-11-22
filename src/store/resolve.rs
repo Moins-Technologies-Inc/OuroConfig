@@ -25,6 +25,21 @@ enum Kind {
     Invalid(FieldError),
 }
 
+impl Kind {
+    /// The kind of refusal, without the value (for logs, review B-m8).
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown_key",
+            Self::Deserialize(_) => "wrong_type",
+            Self::Invalid(error) => match error.kind {
+                crate::error::FieldErrorKind::OutOfRange { .. } => "out_of_range",
+                crate::error::FieldErrorKind::InvalidFormat { .. } => "invalid_format",
+                crate::error::FieldErrorKind::Custom(_) => "check_failed",
+            },
+        }
+    }
+}
+
 /// Mutable state of one resolution.
 struct Ctx<'a> {
     inputs: &'a [LayerInput],
@@ -70,7 +85,9 @@ impl Ctx<'_> {
                 },
             });
         }
-        tracing::warn!(layer = %input.layer, source = %input.source, key = %key, reason = %reason, "config.value_refused");
+        // The reason quotes the refused value, which may be a secret typed into the wrong
+        // key: the log names the kind of refusal only (review B-m8).
+        tracing::warn!(layer = %input.layer, source = %input.source, key = %key, kind = kind.name(), "config.value_refused");
         let warning = match &input.source {
             Source::File(path) => ConfigWarning::Broken {
                 layer: input.layer,

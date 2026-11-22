@@ -74,8 +74,7 @@ fn logs_of(content: &str) -> String {
             .any(|w| matches!(w, ConfigWarning::Broken { .. })),
         "{warnings:?}"
     );
-    let text = captured.lock().unwrap().clone();
-    text
+    captured.lock().unwrap().clone()
 }
 
 #[test]

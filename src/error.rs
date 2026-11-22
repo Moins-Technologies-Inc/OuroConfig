@@ -291,6 +291,13 @@ pub enum ConfigError {
         /// Serializer message.
         message: String,
     },
+    /// The regenerated repair would have activated a key or changed a value, so nothing was
+    /// written (D5: repair only comments out; review N1).
+    #[error("refused to repair {path}: the result would not only comment out refused keys")]
+    RepairRefused {
+        /// File.
+        path: PathBuf,
+    },
     /// The file to repair changed since it was loaded.
     #[error("{path} changed since it was loaded; reload before repairing")]
     Changed {

@@ -26,9 +26,10 @@ pub(crate) const ETC_OURO: &str = "/etc/ouro";
 /// Packaged presets and profiles.
 pub(crate) const SHARE_OURO: &str = "/usr/share/ouro";
 
-/// The host layer's file name stem for the raw host name `raw` (RED scaffolding).
+/// The host layer's file name stem for the raw host name `raw`: lowercased, in both trusts
+/// (CORE-003 section 1, review M4); validated by the caller.
 pub(crate) fn host_layer_name(raw: &str) -> String {
-    raw.to_owned()
+    raw.to_ascii_lowercase()
 }
 
 /// The lowercase `uname` node name, if it is UTF-8 (the host layer's name in both trusts).
@@ -37,7 +38,7 @@ pub(crate) fn uname_hostname() -> Option<String> {
         .nodename()
         .to_str()
         .ok()
-        .map(str::to_ascii_lowercase)
+        .map(host_layer_name)
 }
 
 /// The layout System trust reads from: the system root `/` with trusted uid 0, or (feature
@@ -111,7 +112,7 @@ impl SystemRoot {
     pub(crate) fn raw_hostname(&self) -> Option<String> {
         match &self.hostname {
             HostSource::Uname => uname_hostname(),
-            HostSource::Fixed(name) => name.as_deref().map(str::to_ascii_lowercase),
+            HostSource::Fixed(name) => name.as_deref().map(host_layer_name),
         }
     }
 }
@@ -123,7 +124,8 @@ pub(crate) struct SystemLayers {
 }
 
 /// Read every System-trust layer: `/etc/ouro/system.toml` and `/etc/ouro/<app>.toml`
-/// (required), the host file, then the preset and profile under `/usr/share/ouro` (optional).
+/// (required), the host file (optional), then the preset and profile under `/usr/share/ouro`
+/// (required when a System file names them, review B-M4).
 pub(crate) fn collect<F: FsOps>(
     fs: &F,
     sys: &SystemRoot,
@@ -158,30 +160,54 @@ pub(crate) fn collect<F: FsOps>(
     };
     let early: Vec<LayerInput> = [host, system, app_file].into_iter().flatten().collect();
     let bootstrap = Bootstrap::from_inputs(&early.iter().rev().collect::<Vec<_>>());
-    let share = |sub| ["usr", "share", "ouro", sub];
     let mut inputs = Vec::new();
-    let preset = format!("{}.toml", bootstrap.preset);
-    inputs.extend(load(
+    inputs.extend(named_layer(
         fs,
         sys,
         Layer::Preset,
-        &share("presets"),
-        &preset,
-        false,
+        "presets",
+        &bootstrap.preset,
+        bootstrap.preset_named,
     )?);
     if let Some(profile) = &bootstrap.profile {
-        let profile = format!("{profile}.toml");
-        inputs.extend(load(
+        inputs.extend(named_layer(
             fs,
             sys,
             Layer::Profile,
-            &share("profiles"),
-            &profile,
-            false,
+            "profiles",
+            profile,
+            true,
         )?);
     }
     inputs.extend(early);
     Ok(SystemLayers { inputs, bootstrap })
+}
+
+/// Read the preset or profile `name` from `/usr/share/ouro/<sub>/`. When a System file names
+/// it (`named`) and it does not exist, fail closed (E16, review B-M4); the unnamed default
+/// preset stays optional.
+fn named_layer<F: FsOps>(
+    fs: &F,
+    sys: &SystemRoot,
+    layer: Layer,
+    sub: &str,
+    name: &str,
+    named: bool,
+) -> Result<Option<LayerInput>, ConfigError> {
+    let dirs = ["usr", "share", "ouro", sub];
+    let file = format!("{name}.toml");
+    let found = load(fs, sys, layer, &dirs, &file, false)?;
+    if found.is_none() && named {
+        let path = display_path(&dirs, &file);
+        tracing::error!(layer = %layer, layer_name = name, path = %path.display(), "config.named_layer_missing");
+        return Err(ConfigError::MissingLayerTarget {
+            layer,
+            name: name.to_owned(),
+            path,
+            backtrace: DevBacktrace::capture(),
+        });
+    }
+    Ok(found)
 }
 
 /// Read and parse one System-trust file; a syntax error fails closed.
@@ -269,7 +295,8 @@ pub(crate) fn read_trusted<F: FsOps>(
         Ok(Some(stat)) => check_regular(&stat, &file_path)?,
         Err(e) => return Err(untrusted(&file_path, unreadable(&e))),
     }
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     let fd = match fs.openat2(dir, &c_name, flags, Mode::empty(), BENEATH) {
         Ok(fd) => fd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return missing(),
@@ -389,7 +416,8 @@ mod tests {
     }
 
     /// CORE-003 section 1: the host layer is selected by the lowercase `uname` node name, in
-    /// System trust as in User trust (review M4).
+    /// System trust as in User trust (review M4); both host sources go through
+    /// `host_layer_name` (the host-independent check is above, review N3).
     #[test]
     fn the_uname_host_name_is_lowercased() {
         let sys = SystemRoot {
@@ -398,11 +426,12 @@ mod tests {
             hostname: HostSource::Uname,
         };
         let nodename = rustix::system::uname();
-        let expected = nodename
-            .nodename()
-            .to_str()
-            .ok()
-            .map(str::to_ascii_lowercase);
+        let expected = nodename.nodename().to_str().ok().map(host_layer_name);
         assert_eq!(sys.raw_hostname(), expected);
+        let fixed = SystemRoot {
+            hostname: HostSource::Fixed(Some("BOX1".to_owned())),
+            ..sys
+        };
+        assert_eq!(fixed.raw_hostname().as_deref(), Some("box1"));
     }
 }

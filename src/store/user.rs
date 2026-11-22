@@ -198,7 +198,8 @@ fn read_first<const N: usize>(
             file: Some(index),
         }),
         Err(error) => {
-            tracing::warn!(layer = %layer, path = %candidate.path.display(), line = ?error.line, reason = %error.message, "config.file_broken");
+            // The parser message can quote the file's text: logged by position only (B-m8).
+            tracing::warn!(layer = %layer, path = %candidate.path.display(), line = ?error.line, col = ?error.col, "config.file_broken");
             warnings.push(ConfigWarning::Broken {
                 layer,
                 path: candidate.path.clone(),

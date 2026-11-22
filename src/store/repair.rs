@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use toml_edit::{InlineTable, Item, TableLike, Value};
 
-use super::layers::{LayerFile, Refused, line_col, walk};
+use super::layers::{LayerFile, Refused, display_item, line_col, walk};
 use super::{RepairOutcome, RepairPlan, Trust, WritableLayer};
 use crate::DevBacktrace;
 use crate::error::ConfigError;
@@ -47,10 +47,22 @@ pub(crate) fn repair<F: FsOps>(
     let mut backup_name = file_name.to_os_string();
     backup_name.push(format!(".bak-{now}"));
     let backup = parent.join(&backup_name);
+    let contents = regenerate(file, &backup_name.to_string_lossy(), now);
+    if file.syntax.is_none() {
+        let original = String::from_utf8_lossy(&file.bytes);
+        if !only_comments_out(&original, &contents, &file.invalid) {
+            // Defence in depth behind the escaping of comments (review N1): never write a
+            // repair that would activate a key or change a value.
+            tracing::error!(path = %file.path.display(), "config.repair_refused");
+            return Err(ConfigError::RepairRefused {
+                path: file.path.clone(),
+            });
+        }
+    }
     let plan = RepairPlan {
         path: file.path.clone(),
         backup: backup.clone(),
-        contents: regenerate(file, &backup_name.to_string_lossy(), now),
+        contents,
         reasons: reasons(file),
     };
     if !confirm(&plan) {
@@ -141,12 +153,27 @@ fn regenerate(file: &LayerFile, backup_name: &str, now: u64) -> String {
     out
 }
 
-/// `# ouro: invalid (<reason>): <line>`.
+/// `# ouro: invalid (<reason>): <line>`. The reason is one comment line whatever it holds:
+/// every control character, line breaks included, is escaped (review N1).
 fn push_commented(out: &mut String, reason: &str, line: &str) {
     out.push_str("# ouro: invalid (");
-    out.push_str(&reason.replace("): ", ") "));
+    out.push_str(&comment_text(reason).replace("): ", ") "));
     out.push_str("): ");
     out.push_str(line);
+}
+
+/// `text` with every control character escaped (`\n`, `\u{1b}`), so it can never end a TOML
+/// comment or a line.
+fn comment_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A key-value line whose inline table loses its refused entries.
@@ -240,7 +267,7 @@ fn render(text: &str, span: Range<usize>, value: &str, entries: &[&Refused]) -> 
     let last = line_col(text, end.saturating_sub(1).max(start)).0;
     let reasons = entries
         .iter()
-        .map(|e| format!("{}: {}", e.key, one_line(&e.reason)))
+        .map(|e| comment_text(&format!("{}: {}", e.key, one_line(&e.reason))))
         .collect::<Vec<_>>()
         .join("; ");
     Some(InlineEdit {
@@ -304,7 +331,7 @@ fn reasons(file: &LayerFile) -> Vec<String> {
     reasons.extend(
         file.invalid
             .iter()
-            .map(|r| format!("{}: {}", r.key, one_line(&r.reason))),
+            .map(|r| comment_text(&format!("{}: {}", r.key, one_line(&r.reason)))),
     );
     reasons
 }
@@ -314,9 +341,32 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whether `regenerated` only comments out (RED scaffolding).
-fn only_comments_out(_original: &str, _regenerated: &str, _refused: &[Refused]) -> bool {
-    true
+/// Whether `regenerated` only comments out (D5, acceptance 15, review N1): it parses, every
+/// key it holds is in `original` with the same value, and no `refused` key is still active.
+fn only_comments_out(original: &str, regenerated: &str, refused: &[Refused]) -> bool {
+    let leaves = |text: &str| -> Option<BTreeMap<KeyPath, String>> {
+        let doc = toml_edit::Document::parse(text.to_owned()).ok()?;
+        let mut out = Vec::new();
+        walk(
+            doc.as_table(),
+            &KeyPath::from_segments(Vec::<String>::new()),
+            None,
+            &mut out,
+        );
+        Some(
+            out.into_iter()
+                .map(|leaf| (leaf.key, display_item(&leaf.item)))
+                .collect(),
+        )
+    };
+    let (Some(before), Some(after)) = (leaves(original), leaves(regenerated)) else {
+        return false;
+    };
+    let kept = after
+        .iter()
+        .all(|(key, value)| before.get(key) == Some(value));
+    let dropped = refused.iter().all(|r| !after.contains_key(&r.key));
+    kept && dropped
 }
 
 fn c_name(bytes: &[u8], path: &Path) -> Result<CString, ConfigError> {
