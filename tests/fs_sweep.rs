@@ -5,6 +5,9 @@
 //! temp often has the target's mode (`0644`), so any local reader could otherwise hold a lock
 //! on a crash leftover and keep it forever. Leftovers older than one hour that no live
 //! `Staged` marks are removed by the next stage in the directory, markers included.
+//!
+//! Review R3-2 (round 4): a marker counts as free only when it is a private, empty,
+//! single-link file of ours (mutants M10-M12), and `abort` removes it (M23).
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
@@ -15,6 +18,7 @@
 mod common;
 
 use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -134,4 +138,65 @@ fn a_live_readable_temp_that_a_reader_holds_is_kept() {
     assert!(temp.exists(), "live temp swept");
     first.commit(&RealFs, &Expect::Any).unwrap();
     assert_eq!(names(t.path()), ["a.conf", "z.toml"]);
+}
+
+/// An old stray beside an old, unheld marker that `shape` turns into something this crate
+/// never creates: the sweep keeps both (a doubt never removes a file).
+fn an_odd_marker_keeps_its_old_temp(shape: impl FnOnce(&Path)) -> tempfile::TempDir {
+    let t = tmp();
+    old_file(t.path(), STRAY, 0o644);
+    old_file(t.path(), STRAY_MARKER, 0o600);
+    shape(&t.path().join(STRAY_MARKER));
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    write_z(&dir);
+    let left: Vec<String> = names(t.path())
+        .into_iter()
+        .filter(|n| n.starts_with(".x.toml"))
+        .collect();
+    assert_eq!(left, [STRAY_MARKER, STRAY]);
+    t
+}
+
+/// Mutant M10: a marker that others can open is not ours.
+#[test]
+fn a_marker_open_to_others_keeps_its_old_temp() {
+    an_odd_marker_keeps_its_old_temp(|marker| chmod(marker, 0o644));
+}
+
+/// Mutant M11: live markers are always empty; one with content is not ours.
+#[test]
+fn a_non_empty_marker_keeps_its_old_temp() {
+    let t = an_odd_marker_keeps_its_old_temp(|marker| std::fs::write(marker, b"data").unwrap());
+    assert_eq!(std::fs::read(t.path().join(STRAY_MARKER)).unwrap(), b"data");
+}
+
+/// Mutant M12: a hard-linked marker is not ours, and its other link is never touched.
+#[test]
+fn a_hard_linked_marker_keeps_its_old_temp() {
+    let t = an_odd_marker_keeps_its_old_temp(|marker| {
+        let keep = marker.parent().unwrap().join("keep");
+        std::fs::create_dir(&keep).unwrap();
+        std::fs::hard_link(marker, keep.join("private")).unwrap();
+    });
+    let meta = std::fs::metadata(t.path().join("keep/private")).unwrap();
+    assert_eq!(meta.nlink(), 2);
+}
+
+/// Mutant M23: `abort` of a random temp removes the temp and its live marker.
+#[test]
+fn abort_removes_the_temp_and_its_marker() {
+    let t = tmp();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let staged = stage(
+        &RealFs,
+        &dir,
+        c"a.conf",
+        b"a\n",
+        &WriteOpts::default(),
+        StageTag::Random,
+    )
+    .unwrap();
+    assert_eq!(names(t.path()).len(), 2, "{:?}", names(t.path()));
+    staged.abort(&RealFs).unwrap();
+    assert!(names(t.path()).is_empty(), "{:?}", names(t.path()));
 }

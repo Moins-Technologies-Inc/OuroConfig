@@ -82,6 +82,12 @@ pub trait FsOps {
     fn geteuid(&self) -> u32 {
         rustix::process::geteuid().as_raw()
     }
+
+    /// The effective gid: the group a file created outside a setgid directory gets, which
+    /// [`super::OwnerSpec::Preserve`] gives back to a temp whose target vanished (review n3).
+    fn getegid(&self) -> u32 {
+        rustix::process::getegid().as_raw()
+    }
 }
 
 /// Production [`FsOps`] backed by safe `rustix` syscalls (no `unsafe`, E14).

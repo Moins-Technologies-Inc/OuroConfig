@@ -3,6 +3,8 @@
 //! existing target's owner and group; the final mode is verified before the commit.
 //! Security review B-m2, B-m3: `ModeSpec::Preserve` drops setuid and setgid unless
 //! `ModeSpec::PreserveIncludingSetId` asks for them, and is re-read under the commit's lock.
+//! Review round 4: a vanished target's temp gets the group of a setgid directory (R3-2,
+//! mutant M18), and the effective gid comes through the `FsOps` seam (R3-4).
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
@@ -271,5 +273,78 @@ fn preserve_gives_a_target_that_vanished_before_the_commit_to_the_writer() {
         "the group a new file gets in this directory"
     );
     assert_eq!(mode_of(&path), 0o600);
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+}
+
+/// Review R3-2 (mutant M18), the setgid variant of n3: in a setgid directory a new file gets
+/// the directory's group, so the temp of a vanished target does too. Real kernel; needs a
+/// supplementary group.
+#[test]
+fn preserve_gives_a_vanished_target_the_group_of_a_setgid_directory() {
+    let t = tmp();
+    let primary = my_gid(t.path());
+    let other = rustix::process::getgroups()
+        .unwrap()
+        .iter()
+        .map(|g| g.as_raw())
+        .find(|g| *g != primary)
+        .expect("this real-kernel test needs an account with a supplementary group");
+    rustix::fs::chown(t.path(), None, Some(rustix::fs::Gid::from_raw(other))).unwrap();
+    chmod(t.path(), 0o2700);
+    let path = t.path().join("a");
+    std::fs::write(&path, "old").unwrap();
+    rustix::fs::chown(&path, None, Some(rustix::fs::Gid::from_raw(primary))).unwrap();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let staged = stage(
+        &RealFs,
+        &dir,
+        c"a",
+        b"new",
+        &WriteOpts::default(),
+        StageTag::Random,
+    )
+    .unwrap();
+    let temp = t.path().join(staged.temp_name().to_str().unwrap());
+    assert_eq!(
+        std::fs::metadata(&temp).unwrap().gid(),
+        primary,
+        "staged with the old group"
+    );
+    std::fs::remove_file(&path).unwrap();
+    staged.commit(&RealFs, &Expect::Absent).unwrap();
+    let meta = std::fs::metadata(&path).unwrap();
+    assert_eq!((meta.uid(), meta.gid()), (my_uid(t.path()), other));
+    assert_eq!(mode_of(&path), 0o600);
+}
+
+/// Review R3-4: outside a setgid directory the group of a new file is the effective gid,
+/// taken from the `FsOps` seam like the effective uid.
+#[test]
+fn preserve_takes_the_effective_gid_of_a_vanished_target_from_the_seam() {
+    let t = tmp();
+    let path = t.path().join("a");
+    std::fs::write(&path, "old").unwrap();
+    let fs = RecFs::default();
+    let egid = my_gid(t.path()).wrapping_add(4243);
+    fs.fake_egid.set(Some(egid));
+    fs.fchown_noop.set(true);
+    let dir = Dir::open_user(&fs, t.path()).unwrap();
+    let staged = stage(
+        &fs,
+        &dir,
+        c"a",
+        b"new",
+        &WriteOpts::default(),
+        StageTag::Random,
+    )
+    .unwrap();
+    assert!(fs.fchowns.borrow().is_empty(), "{:?}", fs.fchowns.borrow());
+    std::fs::remove_file(&path).unwrap();
+    staged.commit(&fs, &Expect::Absent).unwrap();
+    assert_eq!(
+        *fs.fchowns.borrow(),
+        [(Some(my_uid(t.path())), Some(egid))],
+        "the temp goes to the effective uid and gid"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), b"new");
 }

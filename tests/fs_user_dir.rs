@@ -6,6 +6,9 @@
 //!   is replaced by a private one under a safe repair; one that someone holds, or that is not
 //!   a regular file of the effective uid, is refused with an error naming the file.
 //! - n2: a `.ouro.lock` that is a directory is "not a regular file", not an `EISDIR` lock error.
+//! - R3-1 (round 4): only an empty or hard-linked `.ouro.lock` is repaired; a non-empty file
+//!   with one link keeps its bytes and is refused with an error naming it.
+//! - R3-2 (round 4): another uid's `.ouro.lock` is never repaired.
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
@@ -15,6 +18,7 @@
 
 mod common;
 
+use std::io::Write as _;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -45,13 +49,19 @@ fn write_a(dir: &Dir) -> Result<ouro_config::fs::Committed, FsError> {
 
 /// A private lock file `.ouro.lock` in `dir`, then `mode`.
 fn lock_file_with_mode(dir: &Path, mode: u32) -> PathBuf {
+    lock_file_with(dir, mode, b"")
+}
+
+/// A private lock file `.ouro.lock` in `dir` holding `bytes`, then `mode`.
+fn lock_file_with(dir: &Path, mode: u32, bytes: &[u8]) -> PathBuf {
     let lock = dir.join(USER_LOCK_FILE);
-    std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&lock)
         .unwrap();
+    file.write_all(bytes).unwrap();
     chmod(&lock, mode);
     lock
 }
@@ -218,4 +228,77 @@ fn a_lock_file_that_is_a_directory_is_not_a_regular_file() {
         )
     );
     assert!(t.path().join(USER_LOCK_FILE).is_dir());
+}
+
+/// Review R3-1: lock files this crate creates are always empty, so a non-empty `.ouro.lock`
+/// with one link is not ours to delete. It is refused, named, and keeps its bytes.
+#[test]
+fn a_non_empty_lock_file_is_refused_and_its_bytes_are_kept() {
+    let t = tmp();
+    let data = b"user data under the reserved name\n";
+    assert_eq!(data.len(), 34);
+    let lock = lock_file_with(t.path(), 0o644, data);
+    let before = std::fs::metadata(&lock).unwrap().ino();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let (path, op, rule) = unsafe_parts(write_a(&dir));
+    assert_eq!(
+        (path, op, rule),
+        (
+            lock.clone(),
+            FsOp::Lock,
+            FsUnsafeRule::OpenToOthers { mode: 0o644 }
+        )
+    );
+    assert_eq!(std::fs::read(&lock).unwrap(), data);
+    assert_eq!(std::fs::metadata(&lock).unwrap().ino(), before);
+    assert!(!t.path().join("a.toml").exists());
+}
+
+/// Review R3-1: a non-empty `.ouro.lock` with a second link is still repaired, because the
+/// other link keeps the bytes.
+#[test]
+fn a_non_empty_hard_linked_lock_file_is_repaired_and_the_other_link_keeps_the_bytes() {
+    let t = tmp();
+    let lock = lock_file_with(t.path(), 0o600, b"precious");
+    std::fs::create_dir(t.path().join("keep")).unwrap();
+    let other = t.path().join("keep/precious.txt");
+    std::fs::hard_link(&lock, &other).unwrap();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    write_a(&dir).unwrap();
+    assert_eq!(std::fs::read(&other).unwrap(), b"precious");
+    assert_eq!(std::fs::metadata(&other).unwrap().nlink(), 1);
+    let meta = std::fs::symlink_metadata(&lock).unwrap();
+    assert_eq!((meta.nlink(), meta.len(), mode_of(&lock)), (1, 0, 0o600));
+}
+
+/// Review R3-2 (mutant M08): a readable, empty `.ouro.lock` of another uid is refused and
+/// never unlinked, though it would be repairable if it were the user's.
+#[test]
+fn another_uids_lock_file_is_never_repaired() {
+    let t = tmp();
+    let lock = lock_file_with_mode(t.path(), 0o644);
+    let before = std::fs::metadata(&lock).unwrap().ino();
+    let fs = RecFs::default();
+    fs.fake_owner_of(&lock, 4242);
+    let dir = Dir::open_user(&fs, t.path()).unwrap();
+    let result = atomic_replace(
+        &fs,
+        &dir,
+        c"a.toml",
+        b"a = 1\n",
+        &WriteOpts::default(),
+        &Expect::Any,
+    );
+    let (path, op, rule) = unsafe_parts(result);
+    assert_eq!(
+        (path, op, rule),
+        (
+            lock.clone(),
+            FsOp::Lock,
+            FsUnsafeRule::UntrustedOwner { uid: 4242 }
+        )
+    );
+    assert_eq!(std::fs::metadata(&lock).unwrap().ino(), before, "unlinked");
+    assert_eq!(mode_of(&lock), 0o644);
+    assert!(!t.path().join("a.toml").exists());
 }

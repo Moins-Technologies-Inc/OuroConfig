@@ -80,6 +80,9 @@ pub fn names(dir: &Path) -> Vec<String> {
     v
 }
 
+/// A hook of [`RecFs::after_flock_ex`].
+pub type FlockHook = Box<dyn FnMut(&io::Result<()>)>;
+
 /// `FsOps` wrapper over `RealFs` that records every call and can inject failures.
 #[derive(Default)]
 pub struct RecFs {
@@ -98,6 +101,12 @@ pub struct RecFs {
     faked_inodes: RefCell<HashMap<(u64, u64), u32>>,
     /// Report this effective uid from `geteuid`.
     pub fake_euid: Cell<Option<u32>>,
+    /// Report this effective gid from `getegid` (review R3-4).
+    pub fake_egid: Cell<Option<u32>>,
+    /// Run after every `flock(LOCK_EX | LOCK_NB)`, with its result, before it is returned: a
+    /// deterministic stand-in for another process acting between that `flock` and the
+    /// writer's next call (review R3-2, R3-3, R3-6). Set it with [`RecFs::after_lock_ex`].
+    pub after_flock_ex: RefCell<Option<FlockHook>>,
     /// Report this `(uid, gid)` from `fstatat_nofollow` for this name.
     pub fake_ids: RefCell<Option<(CString, u32, u32)>>,
     /// Every `fchown` request, as `(uid, gid)`.
@@ -133,6 +142,31 @@ impl RecFs {
         self.faked_inodes
             .borrow_mut()
             .insert((meta.dev(), meta.ino()), uid);
+    }
+
+    /// Run `hook` after every later `flock(LOCK_EX | LOCK_NB)` through this fake, with its
+    /// result (the real `flock` has already happened).
+    pub fn after_lock_ex(&self, hook: impl FnMut(&io::Result<()>) + 'static) {
+        *self.after_flock_ex.borrow_mut() = Some(Box::new(hook));
+    }
+
+    /// Run `act` once, after the next `flock(LOCK_EX | LOCK_NB)` through this fake.
+    pub fn once_after_lock_ex(&self, act: impl FnOnce() + 'static) {
+        let mut act = Some(act);
+        self.after_lock_ex(move |_| {
+            if let Some(act) = act.take() {
+                act();
+            }
+        });
+    }
+
+    /// Number of `flock(LOCK_EX | LOCK_NB)` calls so far.
+    pub fn lock_ex_count(&self) -> usize {
+        self.flocks
+            .borrow()
+            .iter()
+            .filter(|op| **op == FlockOperation::NonBlockingLockExclusive)
+            .count()
     }
 
     /// Number of calls of operation `op` so far.
@@ -245,7 +279,19 @@ impl FsOps for RecFs {
     fn flock(&self, fd: BorrowedFd<'_>, op: FlockOperation) -> io::Result<()> {
         self.enter("flock")?;
         self.flocks.borrow_mut().push(op);
-        RealFs.flock(fd, op)
+        let result = RealFs.flock(fd, op);
+        if op == FlockOperation::NonBlockingLockExclusive {
+            // Taken out while it runs, so the hook may use this fake itself.
+            let hook = self.after_flock_ex.borrow_mut().take();
+            if let Some(mut hook) = hook {
+                hook(&result);
+                let mut slot = self.after_flock_ex.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(hook);
+                }
+            }
+        }
+        result
     }
     fn mkdirat(&self, dir: BorrowedFd<'_>, name: &CStr, mode: Mode) -> io::Result<()> {
         self.enter("mkdirat")?;
@@ -265,5 +311,8 @@ impl FsOps for RecFs {
     }
     fn geteuid(&self) -> u32 {
         self.fake_euid.get().unwrap_or_else(|| RealFs.geteuid())
+    }
+    fn getegid(&self) -> u32 {
+        self.fake_egid.get().unwrap_or_else(|| RealFs.getegid())
     }
 }
