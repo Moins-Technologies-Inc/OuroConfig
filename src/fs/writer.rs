@@ -528,8 +528,19 @@ pub fn stage<F: FsOps>(
 
 /// Give the temp to the writing process, as every new file is (review n3): the effective uid
 /// and the group a file created in `dir` gets (the directory's group when it is setgid, the
-/// effective gid otherwise). For a target that vanished after [`stage`] gave the temp its
-/// owner.
+/// effective gid otherwise), both from the [`FsOps`] seam (review R3-4). For a target that
+/// vanished after [`stage`] gave the temp its owner.
+///
+/// Two accepted limits, both fail-safe:
+///
+/// - On a `grpid` (`bsdgroups`) mount the kernel gives every new file the directory's group,
+///   setgid or not. This rule gives the effective gid there instead: the writer's own group,
+///   with the new-file mode re-applied afterwards (`0600` for `ModeSpec::Preserve`), so the
+///   file is never given to a group the writer is not in (review R3-4).
+/// - In a setgid directory whose group the writer is not a member of (only root can set one
+///   up), the `fchown` fails with `EPERM` and the commit fails with [`FsError::Permission`]
+///   before the rename, although the kernel would give that group to a new file. Nothing is
+///   written (review B3-n3).
 fn give_to_writer<F: FsOps>(
     fs: &F,
     dir: &Dir,
@@ -541,7 +552,7 @@ fn give_to_writer<F: FsOps>(
     let gid = if parent.st_mode & 0o2000 != 0 {
         parent.st_gid
     } else {
-        rustix::process::getegid().as_raw()
+        fs.getegid()
     };
     let uid = fs.geteuid();
     let temp = fs.fstat(fd.as_fd()).map_err(err(FsOp::Stat))?;
