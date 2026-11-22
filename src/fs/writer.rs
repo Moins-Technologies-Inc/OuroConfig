@@ -43,8 +43,13 @@ pub enum ModeSpec {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerSpec {
-    /// No `fchown`: the file belongs to the writing process (for [`super::discard_staged`]: the
-    /// stage file must belong to the effective uid).
+    /// Keep the existing target's owner and group, like [`ModeSpec::Preserve`] keeps its mode:
+    /// the temp is `fchown`ed to them when they differ from its own (so rewriting one's own file
+    /// needs no capability, and a root rewrite of a `root:<group>` file keeps the group). A new
+    /// file belongs to the writing process. When the writer may not give the file the target's
+    /// owner the stage fails with [`super::FsError::Permission`] and nothing is written.
+    ///
+    /// For [`super::discard_staged`]: the stage file must belong to the effective uid.
     Preserve,
     /// Exactly this owner (`fchown`; needs `CAP_CHOWN`, CORE-009 helper).
     Exact {
@@ -215,7 +220,10 @@ pub struct Staged {
 }
 
 impl Staged {
-    /// Phase 2, under `flock(dir, LOCK_EX)` (serialises Ouro writers per directory): re-check
+    /// Phase 2, under the directory lock (a non-blocking `flock(LOCK_EX)` on a fresh descriptor
+    /// of the directory, retried per the directory's [`super::LockPolicy`], then
+    /// [`FsError::Lock`]; it serialises Ouro writers per directory, threads sharing one
+    /// [`Dir`] included): re-check
     /// `expect` on the target with `fstatat(AT_SYMLINK_NOFOLLOW)` (a symlinked target is
     /// refused), `renameat` (`RENAME_NOREPLACE` for [`Expect::Absent`]), `fsync` the directory
     /// per [`Durability`], and read back when [`WriteOpts::read_back`].
@@ -344,8 +352,8 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// Phase 1: create the temp beside `name` in `dir` (`O_CREAT | O_EXCL | O_NOFOLLOW |
-/// O_CLOEXEC`, `0600`), write `bytes`, apply mode and owner per `opts`, `fsync`, and read back
-/// through a fresh descriptor when `opts.read_back`.
+/// O_CLOEXEC`, `0600`), write `bytes`, apply owner then mode per `opts` (and check the mode
+/// with `fstat`), `fsync`, and read back through a fresh descriptor when `opts.read_back`.
 ///
 /// ```no_run
 /// use ouro_config::fs::{Dir, Expect, RealFs, StageTag, WriteOpts, stage};
@@ -402,7 +410,13 @@ pub fn stage<F: FsOps>(
     })
 }
 
-/// Write, chmod, chown, fsync and optionally read back the freshly created temp.
+/// Write, chown, chmod, verify the mode, fsync and optionally read back the freshly created
+/// temp.
+///
+/// `fchown` runs before `fchmod`: Linux clears the setuid and setgid bits on every chown, root
+/// included (chown(2)), so the opposite order would silently drop them. The mode is then read
+/// back with `fstat`; a kernel that did not apply the requested bits fails with
+/// [`FsError::ModeMismatch`] before anything is committed.
 #[expect(clippy::too_many_arguments, reason = "internal helper of `stage`")]
 fn fill_temp<F: FsOps>(
     fs: &F,
@@ -417,21 +431,23 @@ fn fill_temp<F: FsOps>(
     let temp_path = join(dir, temp_name);
     let err = |op| move |e| map_io(join(dir, temp_name), op, e);
     fs.write_all(fd.as_fd(), bytes).map_err(err(FsOp::Write))?;
-    let bits = match opts.mode {
-        ModeSpec::Exact(bits) => bits & 0o7777,
-        ModeSpec::Preserve => match fs
-            .fstatat_nofollow(dir.as_fd(), name)
+    let target = if opts.mode == ModeSpec::Preserve || opts.owner == OwnerSpec::Preserve {
+        fs.fstatat_nofollow(dir.as_fd(), name)
             .map_err(|e| map_io(join(dir, name), FsOp::Stat, e))?
-        {
-            Some(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
-                stat.st_mode & 0o7777
-            }
-            _ => NEW_FILE_MODE,
-        },
+            .filter(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+    } else {
+        None
     };
-    fs.fchmod(fd.as_fd(), Mode::from_bits_truncate(bits))
-        .map_err(err(FsOp::Chmod))?;
-    if let OwnerSpec::Exact { uid, gid } = opts.owner {
+    let owner = match (opts.owner, &target) {
+        (OwnerSpec::Exact { uid, gid }, _) => Some((uid, gid)),
+        (OwnerSpec::Preserve, Some(existing)) => {
+            let temp = fs.fstat(fd.as_fd()).map_err(err(FsOp::Stat))?;
+            let wanted = (existing.st_uid, existing.st_gid);
+            (wanted != (temp.st_uid, temp.st_gid)).then_some(wanted)
+        }
+        (OwnerSpec::Preserve, None) => None,
+    };
+    if let Some((uid, gid)) = owner {
         fs.fchown(
             fd.as_fd(),
             Some(Uid::from_raw(uid)),
@@ -439,11 +455,27 @@ fn fill_temp<F: FsOps>(
         )
         .map_err(err(FsOp::Chown))?;
     }
+    let bits = match (opts.mode, &target) {
+        (ModeSpec::Exact(bits), _) => bits & 0o7777,
+        (ModeSpec::Preserve, Some(existing)) => existing.st_mode & 0o7777,
+        (ModeSpec::Preserve, None) => NEW_FILE_MODE,
+    };
+    fs.fchmod(fd.as_fd(), Mode::from_bits_truncate(bits))
+        .map_err(err(FsOp::Chmod))?;
+    let actual = fs.fstat(fd.as_fd()).map_err(err(FsOp::Stat))?.st_mode & 0o7777;
+    if actual != bits {
+        tracing::error!(path = %temp_path.display(), expected = bits, actual, "fs.stage.mode_mismatch");
+        return Err(FsError::ModeMismatch {
+            path: temp_path,
+            expected: bits,
+            actual,
+        });
+    }
     fs.fsync(fd.as_fd()).map_err(err(FsOp::Fsync))?;
     if opts.read_back {
         read_back(fs, dir, temp_name, digest)?;
     }
-    tracing::trace!(path = %temp_path.display(), mode = bits, "fs.stage.filled");
+    tracing::trace!(path = %temp_path.display(), mode = bits, owner = ?owner, "fs.stage.filled");
     Ok(())
 }
 

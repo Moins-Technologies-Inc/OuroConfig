@@ -2,12 +2,13 @@
 //! [`read_back`] and [`fsync_dir`], plus the shared expectation check and directory lock.
 
 use std::ffi::{CStr, CString};
+use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 
 use rustix::fs::{FileType, FlockOperation, Mode, OFlags};
 
-use super::dir::{BENEATH, Dir, check_name, join};
+use super::dir::{BENEATH, DIR_FLAGS, Dir, check_name, join};
 use super::error::{FsError, FsOp, FsUnsafeRule, map_io};
 use super::ops::{FsOps, Stat};
 use super::writer::{
@@ -17,31 +18,56 @@ use super::writer::{
 /// Largest file [`read_back`] and fingerprint checks read (64 MiB).
 pub(crate) const MAX_CHECK_BYTES: u64 = 64 * 1024 * 1024;
 
-/// `flock(dir, LOCK_EX)` for the lifetime of the guard; unlocked (logged on failure) on drop.
+/// Exclusive `flock` on a fresh descriptor of a directory for the lifetime of the guard;
+/// unlocked (logged on failure) on drop.
 ///
-/// The lock belongs to the open file description, which duplicated descriptors share, so it is
-/// released explicitly rather than by closing a duplicate.
+/// The descriptor is opened anew (`openat2(dir, ".")`), so the lock belongs to an open file
+/// description of its own: two guards for one [`Dir`] (two threads committing through it)
+/// exclude each other, and one guard's unlock never releases another's lock. Each attempt is
+/// `LOCK_EX | LOCK_NB`, retried per [`Dir::lock_policy`]; a failed attempt changes nothing, so
+/// the retry is idempotent (E15). A holder that never lets go yields [`FsError::Lock`] instead
+/// of a wait without end (any user who can open the directory can `flock` it).
 pub(crate) struct DirLock<'a, F: FsOps> {
     fs: &'a F,
     dir: &'a Dir,
+    fd: OwnedFd,
 }
 
 impl<'a, F: FsOps> DirLock<'a, F> {
-    /// Block until the exclusive lock on `dir` is held.
+    /// Take the exclusive lock on `dir`, or fail with [`FsError::Lock`] once the policy's
+    /// attempts are used up.
     pub(crate) fn acquire(fs: &'a F, dir: &'a Dir) -> Result<Self, FsError> {
-        fs.flock(dir.as_fd(), FlockOperation::LockExclusive)
-            .map_err(|source| FsError::Lock {
-                path: dir.path().to_path_buf(),
-                op: FsOp::Lock,
-                source,
-            })?;
-        Ok(Self { fs, dir })
+        let lock_error = |source| FsError::Lock {
+            path: dir.path().to_path_buf(),
+            op: FsOp::Lock,
+            source,
+        };
+        let fd = fs
+            .openat2(dir.as_fd(), c".", DIR_FLAGS, Mode::empty(), BENEATH)
+            .map_err(|e| map_io(dir.path().to_path_buf(), FsOp::Lock, e))?;
+        let policy = dir.lock_policy();
+        let attempts = policy.attempts.max(1);
+        let mut attempt = 1;
+        loop {
+            match fs.flock(fd.as_fd(), FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(Self { fs, dir, fd }),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempt < attempts => {
+                    tracing::debug!(path = %dir.path().display(), attempt, "fs.lock_busy");
+                    std::thread::sleep(policy.backoff);
+                    attempt += 1;
+                }
+                Err(error) => {
+                    tracing::warn!(path = %dir.path().display(), attempt, %error, "fs.lock_failed");
+                    return Err(lock_error(error));
+                }
+            }
+        }
     }
 }
 
 impl<F: FsOps> Drop for DirLock<'_, F> {
     fn drop(&mut self) {
-        if let Err(error) = self.fs.flock(self.dir.as_fd(), FlockOperation::Unlock) {
+        if let Err(error) = self.fs.flock(self.fd.as_fd(), FlockOperation::Unlock) {
             tracing::warn!(path = %self.dir.path().display(), %error, "fs.unlock_failed");
         }
     }
@@ -171,7 +197,7 @@ pub fn staged_files<F: FsOps>(
 /// Recovery cleanup (CORE-009 B1/R5-8): unlink exactly `.<name>.ouro-<tx>.stage` in `dir`
 /// after `fstatat(AT_SYMLINK_NOFOLLOW)` shows a regular file with `nlink == 1` owned as
 /// `expected_owner` says ([`OwnerSpec::Preserve`]: the effective uid), then `fsync` the
-/// directory. Runs under the directory lock.
+/// directory. Runs under the directory lock (see [`super::LockPolicy`]).
 ///
 /// ```no_run
 /// use ouro_config::fs::{Dir, OwnerSpec, RealFs, TxId, discard_staged};
@@ -219,7 +245,8 @@ pub fn discard_staged<F: FsOps>(
     fsync_dir(fs, dir)
 }
 
-/// Guarded removal (CORE-009 `Op::Remove`): under `flock(dir, LOCK_EX)`, check `name` with
+/// Guarded removal (CORE-009 `Op::Remove`): under the directory lock (see
+/// [`super::LockPolicy`]), check `name` with
 /// `fstatat(AT_SYMLINK_NOFOLLOW)` against `expect` (symlinks refused), unlink, `fsync` the
 /// directory. With [`Expect::Absent`] an absent target is success and a present one `Exists`;
 /// with [`Expect::Any`] an absent target is `NotFound`.

@@ -318,7 +318,8 @@ impl Dir {
         self.lock
     }
 
-    /// Duplicate the descriptor (shares the open file description, and so its `flock`).
+    /// Duplicate the descriptor (shares the open file description; the directory lock is taken
+    /// on a fresh descriptor instead, so duplicates never share it).
     pub(crate) fn try_clone(&self) -> Result<Self, FsError> {
         let fd = self
             .fd
