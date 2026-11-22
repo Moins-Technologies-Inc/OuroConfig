@@ -34,5 +34,5 @@ pub use writer::{
     WriteOpts, atomic_replace, fingerprint, stage,
 };
 
-pub(crate) use dir::{BENEATH, absolute_cstring};
-pub(crate) use error::map_io;
+#[cfg(feature = "store")]
+pub(crate) use dir::{BENEATH, DIR_FLAGS};

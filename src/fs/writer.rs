@@ -1,13 +1,25 @@
 //! Two-phase atomic writer: [`stage`] a temp file beside the target, then [`Staged::commit`].
 
 use std::ffi::{CStr, CString};
-use std::path::PathBuf;
+use std::os::fd::{AsFd, OwnedFd};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use rustix::fs::{FileType, Gid, Mode, OFlags, RenameFlags, Uid};
 use sha2::{Digest, Sha256};
 
-use super::dir::Dir;
-use super::error::{FsError, FsOp};
+use super::dir::{BENEATH, Dir, check_name, join};
+use super::error::{FsError, FsOp, map_io};
 use super::ops::{FsOps, Stat};
+use super::recover::{DirLock, check_expect, read_back};
+
+/// Mode of a new file with [`ModeSpec::Preserve`] (U5).
+const NEW_FILE_MODE: u32 = 0o600;
+/// Random temps older than this are strays.
+const STALE_AFTER_SECS: u64 = 3600;
+/// Infix between the target name and the tag.
+const TAG_INFIX: &[u8] = b".ouro-";
+/// Suffix of transaction stage files.
+pub(crate) const STAGE_SUFFIX: &[u8] = b".stage";
 
 /// Mode policy for staged files and created directories.
 ///
@@ -187,6 +199,9 @@ pub struct Committed {
 }
 
 /// A staged temp file waiting for [`Staged::commit`] or [`Staged::abort`].
+///
+/// Dropping it unlinks a [`StageTag::Random`] temp (through `rustix` directly, outside the
+/// seam, because `Drop` has no `FsOps` handle); a [`StageTag::Tx`] stage stays for the journal.
 #[derive(Debug)]
 pub struct Staged {
     dir: Dir,
@@ -195,6 +210,7 @@ pub struct Staged {
     digest: [u8; 32],
     opts: WriteOpts,
     random: bool,
+    renamed: bool,
     done: bool,
 }
 
@@ -204,32 +220,95 @@ impl Staged {
     /// refused), `renameat` (`RENAME_NOREPLACE` for [`Expect::Absent`]), `fsync` the directory
     /// per [`Durability`], and read back when [`WriteOpts::read_back`].
     ///
-    /// On failure a [`StageTag::Random`] temp is unlinked; a [`StageTag::Tx`] stage is kept.
+    /// On failure before the rename a [`StageTag::Random`] temp is unlinked; a
+    /// [`StageTag::Tx`] stage is kept. A non-Ouro writer can still race between the re-check
+    /// and `renameat` (no kernel compare-and-rename); that window is documented, not gated.
     pub fn commit<F: FsOps>(mut self, fs: &F, expect: &Expect) -> Result<Committed, FsError> {
-        let _ = (fs, expect, &self.name, self.digest, self.opts, self.random);
+        let result = self.commit_locked(fs, expect);
+        if result.is_err() && !self.renamed && self.random {
+            unlink_logged(fs, &self.dir, &self.temp_name);
+        }
         self.done = true;
-        Err(FsError::Io {
-            path: super::dir::join(&self.dir, &self.name),
-            op: FsOp::Rename,
-            source: std::io::Error::other("not implemented yet (RED)"),
+        result
+    }
+
+    fn commit_locked<F: FsOps>(&mut self, fs: &F, expect: &Expect) -> Result<Committed, FsError> {
+        let target = join(&self.dir, &self.name);
+        let _lock = DirLock::acquire(fs, &self.dir)?;
+        check_expect(fs, &self.dir, &self.name, expect, FsOp::Rename)?;
+        let flags = if *expect == Expect::Absent {
+            RenameFlags::NOREPLACE
+        } else {
+            RenameFlags::empty()
+        };
+        fs.renameat(self.dir.as_fd(), &self.temp_name, &self.name, flags)
+            .map_err(|e| map_io(target.clone(), FsOp::Rename, e))?;
+        self.renamed = true;
+        let durable = match self.opts.durability {
+            Durability::File => true,
+            Durability::FileAndDir => match fs.fsync(self.dir.as_fd()) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(path = %target.display(), %error, "fs.commit.dir_fsync_failed");
+                    false
+                }
+            },
+        };
+        if self.opts.read_back {
+            read_back(fs, &self.dir, &self.name, &self.digest)?;
+        }
+        let stat = fs
+            .fstatat_nofollow(self.dir.as_fd(), &self.name)
+            .map_err(|e| map_io(target.clone(), FsOp::Stat, e))?
+            .ok_or_else(|| FsError::NotFound {
+                path: target.clone(),
+                op: FsOp::Stat,
+            })?;
+        tracing::debug!(path = %target.display(), durable, "fs.commit");
+        Ok(Committed {
+            fingerprint: fingerprint_with_digest(&stat, self.digest),
+            durable,
         })
     }
 
     /// Unlink the temp file (both tags).
     pub fn abort<F: FsOps>(mut self, fs: &F) -> Result<(), FsError> {
-        let _ = fs;
         self.done = true;
-        Err(FsError::Io {
-            path: super::dir::join(&self.dir, &self.temp_name),
-            op: FsOp::Unlink,
-            source: std::io::Error::other("not implemented yet (RED)"),
-        })
+        fs.unlinkat(self.dir.as_fd(), &self.temp_name)
+            .map_err(|e| map_io(join(&self.dir, &self.temp_name), FsOp::Unlink, e))
     }
 
     /// Name of the temp file inside the directory (for the CORE-009 journal).
     #[must_use]
     pub fn temp_name(&self) -> &CStr {
         &self.temp_name
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if self.done || !self.random {
+            return;
+        }
+        let result = rustix::fs::unlinkat(
+            self.dir.as_fd(),
+            &self.temp_name,
+            rustix::fs::AtFlags::empty(),
+        );
+        if let Err(error) = result {
+            tracing::warn!(
+                path = %join(&self.dir, &self.temp_name).display(),
+                %error,
+                "fs.stage.drop_unlink_failed"
+            );
+        }
+    }
+}
+
+/// Unlink `name`, logging (never dropping) a failure.
+fn unlink_logged<F: FsOps>(fs: &F, dir: &Dir, name: &CStr) {
+    if let Err(error) = fs.unlinkat(dir.as_fd(), name) {
+        tracing::warn!(path = %join(dir, name).display(), %error, "fs.temp_unlink_failed");
     }
 }
 
@@ -283,13 +362,169 @@ pub fn stage<F: FsOps>(
     opts: &WriteOpts,
     tag: StageTag,
 ) -> Result<Staged, FsError> {
-    super::dir::check_name(dir, name, FsOp::OpenTemp)?;
-    let _ = (fs, bytes, opts, tag, PathBuf::new());
-    Err(FsError::Io {
-        path: super::dir::join(dir, name),
-        op: FsOp::OpenTemp,
-        source: std::io::Error::other("not implemented yet (RED)"),
+    check_name(dir, name, FsOp::OpenTemp)?;
+    let random = tag == StageTag::Random;
+    let temp_name = match &tag {
+        StageTag::Random => {
+            remove_stale_temps(fs, dir);
+            random_temp_name(dir, name)?
+        }
+        StageTag::Tx(tx) => tx_stage_name(name, tx),
+    };
+    let staged_dir = dir.try_clone()?;
+    let temp_path = join(dir, &temp_name);
+    let fd = fs
+        .openat2(
+            dir.as_fd(),
+            &temp_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+            BENEATH,
+        )
+        .map_err(|e| map_io(temp_path.clone(), FsOp::OpenTemp, e))?;
+    let digest = sha256(bytes);
+    let filled = fill_temp(fs, dir, name, &temp_name, &fd, bytes, opts, &digest);
+    drop(fd);
+    if let Err(error) = filled {
+        unlink_logged(fs, dir, &temp_name);
+        return Err(error);
+    }
+    tracing::debug!(path = %temp_path.display(), bytes = bytes.len(), "fs.stage");
+    Ok(Staged {
+        dir: staged_dir,
+        name: name.to_owned(),
+        temp_name,
+        digest,
+        opts: *opts,
+        random,
+        renamed: false,
+        done: false,
     })
+}
+
+/// Write, chmod, chown, fsync and optionally read back the freshly created temp.
+#[expect(clippy::too_many_arguments, reason = "internal helper of `stage`")]
+fn fill_temp<F: FsOps>(
+    fs: &F,
+    dir: &Dir,
+    name: &CStr,
+    temp_name: &CStr,
+    fd: &OwnedFd,
+    bytes: &[u8],
+    opts: &WriteOpts,
+    digest: &[u8; 32],
+) -> Result<(), FsError> {
+    let temp_path = join(dir, temp_name);
+    let err = |op| move |e| map_io(join(dir, temp_name), op, e);
+    fs.write_all(fd.as_fd(), bytes).map_err(err(FsOp::Write))?;
+    let bits = match opts.mode {
+        ModeSpec::Exact(bits) => bits & 0o7777,
+        ModeSpec::Preserve => match fs
+            .fstatat_nofollow(dir.as_fd(), name)
+            .map_err(|e| map_io(join(dir, name), FsOp::Stat, e))?
+        {
+            Some(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
+                stat.st_mode & 0o7777
+            }
+            _ => NEW_FILE_MODE,
+        },
+    };
+    fs.fchmod(fd.as_fd(), Mode::from_bits_truncate(bits))
+        .map_err(err(FsOp::Chmod))?;
+    if let OwnerSpec::Exact { uid, gid } = opts.owner {
+        fs.fchown(
+            fd.as_fd(),
+            Some(Uid::from_raw(uid)),
+            Some(Gid::from_raw(gid)),
+        )
+        .map_err(err(FsOp::Chown))?;
+    }
+    fs.fsync(fd.as_fd()).map_err(err(FsOp::Fsync))?;
+    if opts.read_back {
+        read_back(fs, dir, temp_name, digest)?;
+    }
+    tracing::trace!(path = %temp_path.display(), mode = bits, "fs.stage.filled");
+    Ok(())
+}
+
+/// `.<name>.ouro-<16 hex>.tmp` from 8 random bytes (`getrandom`).
+fn random_temp_name(dir: &Dir, name: &CStr) -> Result<CString, FsError> {
+    let mut raw = [0_u8; 8];
+    rustix::rand::getrandom(&mut raw, rustix::rand::GetRandomFlags::empty())
+        .map_err(|e| map_io(join(dir, name), FsOp::OpenTemp, e.into()))?;
+    let mut suffix = String::with_capacity(16);
+    for byte in raw {
+        suffix.push_str(&format!("{byte:02x}"));
+    }
+    Ok(temp_name_with(name, suffix.as_bytes(), b".tmp"))
+}
+
+/// `.<name>.ouro-<tx>.stage`.
+pub(crate) fn tx_stage_name(name: &CStr, tx: &TxId) -> CString {
+    temp_name_with(name, tx.as_str().as_bytes(), STAGE_SUFFIX)
+}
+
+/// `.<name>.ouro-<tag><suffix>`. Never contains NUL: every part comes from a `CStr` or ASCII.
+fn temp_name_with(name: &CStr, tag: &[u8], suffix: &[u8]) -> CString {
+    let mut bytes = Vec::with_capacity(name.to_bytes().len() + tag.len() + 16);
+    bytes.push(b'.');
+    bytes.extend_from_slice(name.to_bytes());
+    bytes.extend_from_slice(TAG_INFIX);
+    bytes.extend_from_slice(tag);
+    bytes.extend_from_slice(suffix);
+    CString::new(bytes).unwrap_or_default()
+}
+
+/// Remove `.<x>.ouro-<16 hex>.tmp` strays owned by us and older than one hour. Best effort:
+/// every failure is logged. `.stage` files are never touched.
+fn remove_stale_temps<F: FsOps>(fs: &F, dir: &Dir) {
+    let mut entries = Vec::new();
+    if let Err(error) = fs.read_dir_names(dir.as_fd(), &mut entries) {
+        tracing::warn!(path = %dir.path().display(), %error, "fs.stray_scan_failed");
+        return;
+    }
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        .saturating_sub(STALE_AFTER_SECS);
+    let euid = rustix::process::geteuid().as_raw();
+    for entry in entries.iter().filter(|e| is_random_temp(e.to_bytes())) {
+        match fs.fstatat_nofollow(dir.as_fd(), entry) {
+            Ok(Some(stat))
+                if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                    && stat.st_uid == euid
+                    && u64::try_from(stat.st_mtime).unwrap_or(u64::MAX) < cutoff =>
+            {
+                tracing::info!(path = %join(dir, entry).display(), "fs.stray_removed");
+                unlink_logged(fs, dir, entry);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(path = %join(dir, entry).display(), %error, "fs.stray_stat_failed");
+            }
+        }
+    }
+}
+
+/// `.<x>.ouro-<16 lowercase hex>.tmp` with a non-empty `<x>`.
+fn is_random_temp(name: &[u8]) -> bool {
+    let Some(rest) = name.strip_prefix(b".") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(b".tmp") else {
+        return false;
+    };
+    let Some(split) = rest.len().checked_sub(16 + TAG_INFIX.len()) else {
+        return false;
+    };
+    let (target, tagged) = rest.split_at(split);
+    let Some(hex) = tagged.strip_prefix(TAG_INFIX) else {
+        return false;
+    };
+    !target.is_empty()
+        && hex
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
 }
 
 /// [`stage`] with [`StageTag::Random`] followed by [`Staged::commit`].

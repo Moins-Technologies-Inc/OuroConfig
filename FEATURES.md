@@ -4,5 +4,16 @@ Status values: Planned, In progress, Review, Done. Every row links its plan in t
 
 | ID | Feature | Plan | Status |
 |---|---|---|---|
-| CORE-003 | Layered typed configuration (`ouro-config`: `Trust::User`/`Trust::System`, `section!`, `ConfigError`, merge/provenance, `schema`) | [CORE-003-ouro-config.md](https://github.com/Moins-Technologies-Inc/OuroHub/blob/main/plans/ouro-core/CORE-003-ouro-config.md) | In progress |
-| CORE-003c | Shared atomic filesystem writer (`ouro_config::fs`: `FsOps`, `RealFs`, `Root`, `Dir`, `stage`/`commit`, `discard_staged`, `remove`, `read_back`, `fsync_dir`) | [CORE-003-ouro-config.md](https://github.com/Moins-Technologies-Inc/OuroHub/blob/main/plans/ouro-core/CORE-003-ouro-config.md) | In progress |
+| CORE-003 | Layered typed configuration (`ouro-config`: `Trust::User`/`Trust::System`, `section!`, `ConfigError`, merge/provenance, `schema`) | [CORE-003-ouro-config.md](https://github.com/Moins-Technologies-Inc/OuroHub/blob/main/plans/ouro-core/CORE-003-ouro-config.md) | In progress (slice 1 in review) |
+| CORE-003c | Shared atomic filesystem writer (`ouro_config::fs`: `FsOps`, `RealFs`, `Root`, `Dir`, `stage`/`commit`, `discard_staged`, `remove`, `read_back`, `fsync_dir`) | [CORE-003-ouro-config.md](https://github.com/Moins-Technologies-Inc/OuroHub/blob/main/plans/ouro-core/CORE-003-ouro-config.md) | Review (slice 1) |
+
+## Slice 1 (issues #1, #2)
+
+| Part | Acceptance (CORE-003) | Tests |
+|---|---|---|
+| `ouro_config::fs`: `FsOps` seam, `RealFs` (rustix, no `unsafe`), `Root`, `Dir::{open_beneath, open_user, create_user}`, `stage`/`Staged::{commit, abort}`, `StageTag::{Random, Tx}`, `staged_files`, `discard_staged`, `remove`, `read_back`, `fsync_dir`, `atomic_replace`, `fingerprint` | 3 (atomicity, symlinked target), 12 | `tests/fs_dir.rs`, `tests/fs_write.rs`, `tests/fs_faults.rs` |
+| `section!`, `Registry`, `AppName`/`app_name!`, built-in `layers.*`/`config.*` keys | 1 (keys, docs, defaults; schema part pending) | `tests/section.rs` |
+| `Trust::User`: `defaults < preset < profile < host < user < runtime`, env and programmatic overrides, bootstrap keys, `explain`, broken files and values warned and skipped, unknown keys, confirmed `repair` with `<file>.bak-<unix>` | 2 (without proptest), 15 (without the CLI) | `tests/user_trust.rs` |
+| `Trust::System`: `/etc/ouro/system.toml` then `/etc/ouro/<app>.toml`, every trust rule, fail closed (E16), env/`$HOME`/XDG ignored | 10, 13 | `tests/system_trust.rs` |
+
+Not in slice 1 (later slices): `watch` (inotify reload), `schema` (schemars, JSON Schema, form model), migrations, `EnumMap`/`DynamicTable`, `Store::apply` writes with CAS policies and backups, `cli`, proptest merge properties, benches.

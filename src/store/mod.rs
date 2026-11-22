@@ -2,6 +2,11 @@
 //! typed [`Store::get`], [`Store::explain`] provenance and confirmed [`Store::repair`].
 
 pub(crate) mod dirs;
+pub(crate) mod layers;
+mod merge;
+mod repair;
+mod resolve;
+mod user;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -9,9 +14,11 @@ use std::sync::Arc;
 
 use crate::error::{ConfigError, ConfigWarning};
 use crate::fs::{FsOps, RealFs};
-use crate::key::{Contribution, Explanation, KeyPath, Layer, Rejected};
+use crate::key::{Explanation, KeyMeta, KeyPath, Rejected};
 use crate::section::{AppName, Erased, Registry, Section};
 use crate::trust::SystemRoot;
+use layers::{LayerFile, defaults_input, display_item};
+use merge::{Prov, item_at};
 
 pub use dirs::ConfigDirs;
 
@@ -142,10 +149,11 @@ pub struct Store {
     app: AppName,
     trust: Trust,
     merged: toml_edit::Table,
-    provenance: BTreeMap<KeyPath, Vec<Contribution>>,
+    provenance: BTreeMap<KeyPath, Vec<Prov>>,
     rejected: BTreeMap<KeyPath, Vec<Rejected>>,
     sections: BTreeMap<&'static str, Erased>,
-    metas: BTreeMap<KeyPath, crate::key::KeyMeta>,
+    metas: BTreeMap<KeyPath, KeyMeta>,
+    files: Vec<LayerFile>,
 }
 
 impl Store {
@@ -169,14 +177,50 @@ impl Store {
         opts: &OpenOptions,
         registry: &Registry,
     ) -> Result<(Self, Vec<ConfigWarning>), ConfigError> {
-        let _ = (fs, registry, Layer::Defaults, opts.app);
-        let _ = match &opts.mode {
-            Mode::User(dirs) => dirs.config_dir.is_some(),
-            Mode::System(root) => root.expected_uid == 0,
+        let mut warnings = Vec::new();
+        let mut inputs = vec![defaults_input(registry)?];
+        let (mut files, strict) = match &opts.mode {
+            Mode::User(dirs) => {
+                let found = user::collect(dirs, &mut warnings);
+                inputs.extend(found.inputs);
+                (found.files, found.bootstrap.strict)
+            }
+            Mode::System(root) => {
+                let found = crate::trust::collect(fs, root, opts.app, &mut warnings)?;
+                inputs.extend(found.inputs);
+                (Vec::new(), found.bootstrap.strict)
+            }
         };
-        Err(ConfigError::UnknownNamespace {
-            namespace: "not implemented yet (RED)".to_owned(),
-        })
+        let trust = opts.trust();
+        let resolved =
+            resolve::resolve(registry, &inputs, trust, strict, &mut warnings, &mut files)?;
+        let metas = registry
+            .sections()
+            .iter()
+            .flat_map(|s| {
+                (s.keys)()
+                    .iter()
+                    .map(move |m| (KeyPath::field(s.namespace, m.name), *m))
+            })
+            .collect();
+        tracing::info!(
+            app = opts.app.as_str(),
+            trust = ?trust,
+            layers = inputs.len().saturating_sub(1),
+            warnings = warnings.len(),
+            "config.loaded"
+        );
+        let store = Self {
+            app: opts.app,
+            trust,
+            merged: resolved.merged.table,
+            provenance: resolved.merged.provenance,
+            rejected: resolved.rejected,
+            sections: resolved.sections,
+            metas,
+            files,
+        };
+        Ok((store, warnings))
     }
 
     /// The typed value of section `S`.
@@ -192,8 +236,27 @@ impl Store {
     /// Effective value of `key`, the winning layer with file and `line:col`, every shadowed
     /// value, refused values and the key's declaration.
     pub fn explain(&self, key: &KeyPath) -> Result<Explanation, ConfigError> {
-        let _ = (&self.merged, &self.provenance, &self.rejected, &self.metas);
-        Err(ConfigError::UnknownKey { key: key.clone() })
+        let meta = self.metas.get(key).copied();
+        let value = item_at(&self.merged, key).map(display_item);
+        let rejected = self.rejected.get(key).cloned().unwrap_or_default();
+        let mut history: Vec<_> = self
+            .provenance
+            .get(key)
+            .map(|p| p.iter().map(|p| p.contribution.clone()).collect())
+            .unwrap_or_default();
+        if meta.is_none() && value.is_none() && history.is_empty() && rejected.is_empty() {
+            return Err(ConfigError::UnknownKey { key: key.clone() });
+        }
+        let winner = history.pop();
+        history.reverse();
+        Ok(Explanation {
+            key: key.clone(),
+            value,
+            winner,
+            shadowed: history,
+            rejected,
+            meta,
+        })
     }
 
     /// Application name.
@@ -227,7 +290,6 @@ impl Store {
         layer: WritableLayer,
         confirm: impl FnOnce(&RepairPlan) -> bool,
     ) -> Result<RepairOutcome, ConfigError> {
-        let _ = (fs, layer, confirm);
-        Err(ConfigError::ReadOnlyTrust { trust: self.trust })
+        repair::repair(fs, self.trust, &self.files, layer, confirm)
     }
 }

@@ -11,11 +11,11 @@ use super::error::{FsError, FsOp, FsUnsafeRule, map_io};
 use super::ops::FsOps;
 use super::writer::ModeSpec;
 
-/// Flags for every directory open: read-only directory descriptor, no symlink follow on the last
-/// component, close-on-exec.
+/// Flags for every directory open: read-only directory descriptor, close-on-exec. Symlinks are
+/// refused by the resolve flags (`RESOLVE_NO_SYMLINKS` covers the last component too); adding
+/// `O_NOFOLLOW` would turn that refusal into a misleading `ENOTDIR`.
 pub(crate) const DIR_FLAGS: OFlags = OFlags::DIRECTORY
     .union(OFlags::RDONLY)
-    .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
 /// Resolution for everything beneath a root or a directory handle (R2).
@@ -104,7 +104,7 @@ pub struct Dir {
 }
 
 impl Dir {
-    /// Open `rel` beneath `root` with `openat2(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+    /// Open `rel` beneath `root` with `openat2(O_DIRECTORY | O_CLOEXEC,
     /// RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`.
     ///
     /// `rel` is relative to the root (`/etc/ouro` becomes `etc/ouro`); an empty `rel` opens the
@@ -175,12 +175,79 @@ impl Dir {
     /// # Ok::<(), ouro_config::fs::FsError>(())
     /// ```
     pub fn create_user<F: FsOps>(fs: &F, abs: &Path, mode: ModeSpec) -> Result<Self, FsError> {
-        let _ = (fs, mode, DEFAULT_DIR_MODE, FileType::Directory);
-        let _ = absolute_cstring(abs, FsOp::CreateDir)?;
-        Err(FsError::Io {
+        absolute_cstring(abs, FsOp::CreateDir)?;
+        let bits = match mode {
+            ModeSpec::Exact(bits) => bits & 0o7777,
+            ModeSpec::Preserve => DEFAULT_DIR_MODE,
+        };
+        let mode = Mode::from_bits_truncate(bits);
+        let err = |e| map_io(abs.to_path_buf(), FsOp::CreateDir, e);
+        let refuse = |rule| FsError::Unsafe {
             path: abs.to_path_buf(),
             op: FsOp::CreateDir,
-            source: std::io::Error::other("not implemented yet (RED)"),
+            rule,
+        };
+        let mut current = fs
+            .openat2(
+                rustix::fs::CWD,
+                c"/",
+                OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::NO_MAGICLINKS,
+            )
+            .map_err(err)?;
+        let components: Vec<&std::ffi::OsStr> = abs
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect();
+        let last = components.len().saturating_sub(1);
+        let mut created = false;
+        for (index, component) in components.iter().enumerate() {
+            let name =
+                CString::new(component.as_bytes()).map_err(|_| refuse(FsUnsafeRule::NulByte))?;
+            let strict = created || index == last;
+            let next = match fs.fstatat_nofollow(current.as_fd(), &name).map_err(err)? {
+                Some(stat) => {
+                    let kind = FileType::from_raw_mode(stat.st_mode);
+                    if kind == FileType::Symlink && strict {
+                        return Err(refuse(FsUnsafeRule::SymlinkOrMagicLink));
+                    }
+                    if kind != FileType::Directory && kind != FileType::Symlink {
+                        return Err(refuse(FsUnsafeRule::NotDirectory));
+                    }
+                    // Leading components may be symlinks (a user's `~/.config`); from the final
+                    // or first created component on, nothing is followed.
+                    let (flags, resolve) = if strict {
+                        (DIR_FLAGS, BENEATH)
+                    } else {
+                        (
+                            OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+                            ResolveFlags::NO_MAGICLINKS,
+                        )
+                    };
+                    fs.openat2(current.as_fd(), &name, flags, Mode::empty(), resolve)
+                        .map_err(err)?
+                }
+                None => {
+                    fs.mkdirat(current.as_fd(), &name, mode).map_err(err)?;
+                    let fd = fs
+                        .openat2(current.as_fd(), &name, DIR_FLAGS, Mode::empty(), BENEATH)
+                        .map_err(err)?;
+                    fs.fchmod(fd.as_fd(), mode).map_err(err)?;
+                    fs.fsync(current.as_fd()).map_err(err)?;
+                    tracing::debug!(path = %abs.display(), component = ?component, "fs.create_dir");
+                    created = true;
+                    fd
+                }
+            };
+            current = next;
+        }
+        Ok(Self {
+            fd: current,
+            path: abs.to_path_buf(),
         })
     }
 

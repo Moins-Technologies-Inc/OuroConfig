@@ -256,7 +256,7 @@ pub enum ConfigError {
     #[error("{error} in {location}")]
     Validation {
         /// The failure.
-        error: FieldError,
+        error: Box<FieldError>,
         /// Where the value came from.
         location: Location,
         /// Dev-build backtrace.

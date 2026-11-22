@@ -152,9 +152,9 @@ pub enum FsError {
         /// Operation that failed.
         op: FsOp,
         /// Expected fingerprint.
-        expected: Fingerprint,
+        expected: Box<Fingerprint>,
         /// Observed fingerprint on disk, or `None` if absent.
-        actual: Option<Fingerprint>,
+        actual: Option<Box<Fingerprint>>,
     },
     /// Fresh-fd read-back SHA-256 digest differed from the bytes written.
     ReadBackMismatch {

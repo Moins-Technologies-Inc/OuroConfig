@@ -92,10 +92,10 @@ impl RecFs {
         if self.fail_at.get() == Some(index) {
             return Err(io::Error::from_raw_os_error(5));
         }
-        if let Some((fail, errno)) = *self.fail_op.borrow() {
-            if fail == op {
-                return Err(io::Error::from_raw_os_error(errno));
-            }
+        if let Some((fail, errno)) = *self.fail_op.borrow()
+            && fail == op
+        {
+            return Err(io::Error::from_raw_os_error(errno));
         }
         Ok(())
     }

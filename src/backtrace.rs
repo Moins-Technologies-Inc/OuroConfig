@@ -13,7 +13,7 @@ use std::fmt;
 /// ```
 pub struct DevBacktrace {
     #[cfg(any(debug_assertions, feature = "error-trace"))]
-    inner: std::backtrace::Backtrace,
+    inner: Box<std::backtrace::Backtrace>,
 }
 
 impl DevBacktrace {
@@ -22,7 +22,7 @@ impl DevBacktrace {
     pub fn capture() -> Self {
         Self {
             #[cfg(any(debug_assertions, feature = "error-trace"))]
-            inner: std::backtrace::Backtrace::force_capture(),
+            inner: Box::new(std::backtrace::Backtrace::force_capture()),
         }
     }
 }
