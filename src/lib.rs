@@ -8,32 +8,44 @@
 //! - [`Store`] (feature `store`): `defaults < preset < profile < host < user < runtime` with
 //!   [`Store::explain`] provenance in [`Trust::User`], and the fail-closed [`Trust::System`]
 //!   mode for root and PAM consumers (R9, E16).
-//!
-//! ```
-//! use ouro_config::{ConfigDirs, OpenOptions, Registry, Store};
-//! ouro_config::section! {
-//!     /// Demo settings.
-//!     pub struct Demo in "demo" (version = 1) {
-//!         /// Frame-rate cap; 0 = display rate.
-//!         max_fps: u16 = 0, range = 0 | 30..=480, reload = hot;
-//!     }
-//! }
-//! let base = std::env::temp_dir().join(format!("ouro-lib-doc-{}", std::process::id()));
-//! std::fs::create_dir_all(base.join("config/ouro")).ok();
-//! std::fs::write(base.join("config/ouro/config.toml"), "[demo]\nmax_fps = 60\n").ok();
-//! let registry = Registry::builder().with::<Demo>().build()?;
-//! let opts = OpenOptions::user(ouro_config::app_name!("doc"), ConfigDirs::under(&base));
-//! let (store, _warnings) = Store::open(&opts, &registry)?;
-//! assert_eq!(*store.get::<Demo>()?.max_fps(), 60);
-//! let why = store.explain(&ouro_config::KeyPath::parse("demo.max_fps")?)?;
-//! assert_eq!(why.winner.map(|w| (w.layer, w.line)), Some((ouro_config::Layer::User, Some(2))));
-//! # std::fs::remove_dir_all(&base).ok();
-//! # Ok::<(), ouro_config::ConfigError>(())
-//! ```
+#![cfg_attr(
+    feature = "store",
+    doc = r#"
+```
+use ouro_config::{ConfigDirs, OpenOptions, Registry, Store};
+ouro_config::section! {
+    /// Demo settings.
+    pub struct Demo in "demo" (version = 1) {
+        /// Frame-rate cap; 0 = display rate.
+        max_fps: u16 = 0, range = 0 | 30..=480, reload = hot;
+    }
+}
+let base = std::env::temp_dir().join(format!("ouro-lib-doc-{}", std::process::id()));
+std::fs::create_dir_all(base.join("config/ouro")).ok();
+std::fs::write(base.join("config/ouro/config.toml"), "[demo]\nmax_fps = 60\n").ok();
+let registry = Registry::builder().with::<Demo>().build()?;
+let opts = OpenOptions::user(ouro_config::app_name!("doc"), ConfigDirs::under(&base));
+let (store, _warnings) = Store::open(&opts, &registry)?;
+assert_eq!(*store.get::<Demo>()?.max_fps(), 60);
+let why = store.explain(&ouro_config::KeyPath::parse("demo.max_fps")?)?;
+assert_eq!(why.winner.map(|w| (w.layer, w.line)), Some((ouro_config::Layer::User, Some(2))));
+# std::fs::remove_dir_all(&base).ok();
+# Ok::<(), ouro_config::ConfigError>(())
+```
+"#
+)]
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("ouro-config supports Linux only (owner rule Q6)");
+
+// Review B-m9: `fixture-root` lets a caller pick the trusted uid of System trust and the root
+// of privileged writes. It exists for this crate's tests (debug builds); a release build of
+// any graph that enables it, through feature unification or otherwise, does not compile.
+#[cfg(all(feature = "fixture-root", not(debug_assertions)))]
+compile_error!(
+    "ouro-config: the `fixture-root` feature is for tests only and is refused in release builds"
+);
 
 // Lets `section!` name `ouro_config::...` paths when it expands inside this crate.
 extern crate self as ouro_config;

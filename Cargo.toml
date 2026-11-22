@@ -19,7 +19,8 @@ fs = ["dep:rustix", "dep:sha2", "dep:tracing"]
 # Layered typed store (`Trust::User` / `Trust::System`, `section!`); no schemars, no serde_json.
 store = ["fs", "dep:serde", "dep:toml_edit", "dep:thiserror"]
 # `fs::Root::fixture` and `SystemRoot::fixture` for hermetic tests. Enabled only through the
-# dev-dependency below; a shipped package never enables it.
+# dev-dependency below; a release build that enables it fails to compile (`compile_error!` in
+# `src/lib.rs`, review B-m9), so no shipped binary can contain it.
 fixture-root = ["fs"]
 # Capture `DevBacktrace` in release builds too.
 error-trace = []
@@ -33,9 +34,37 @@ toml_edit = { version = "0.25.19", default-features = false, features = ["parse"
 tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
-# The crate itself with `fixture-root`, so integration tests can build fixture roots.
-ouro-config = { path = ".", features = ["fixture-root"] }
+# The crate itself with `fixture-root` (which implies `fs`), so integration tests can build
+# fixture roots. `default-features = false` keeps `--no-default-features` and `-F fs` test
+# builds free of `store` (review N2); the store's test targets declare it below.
+ouro-config = { path = ".", default-features = false, features = ["fixture-root"] }
 tempfile = "3.27.0"
+
+# Test targets of the layered store; the `fs` targets need only `fs` (implied by the
+# dev-dependency), so `cargo test --no-default-features` runs them against the bare writer.
+[[test]]
+name = "config_dirs"
+required-features = ["store"]
+
+[[test]]
+name = "redaction"
+required-features = ["store"]
+
+[[test]]
+name = "section"
+required-features = ["store"]
+
+[[test]]
+name = "system_trust"
+required-features = ["store"]
+
+[[test]]
+name = "table_checks"
+required-features = ["store"]
+
+[[test]]
+name = "user_trust"
+required-features = ["store"]
 
 [lints.rust]
 unsafe_code = "forbid"
