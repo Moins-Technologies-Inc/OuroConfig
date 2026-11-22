@@ -187,21 +187,17 @@ impl Dir {
     /// reports [`DirTrust::Trusted`] and locks a file in `locks` (review B-M1). Nobody but the
     /// trusted owner can then swap a temp, pre-create a stage name or hold the lock.
     ///
-    /// ```
+    /// A privileged writer (root) opens the production lock directory once and passes it to
+    /// every trusted handle (review R3-5: `Root::fixture` and `LockDir::open` exist only with
+    /// the test-only `fixture-root` feature):
+    ///
+    /// ```no_run
     /// use ouro_config::fs::{Dir, DirTrust, LockDir, RealFs, Root};
-    /// let tmp = tempfile::tempdir()?; // a fixture root of the caller
-    /// let base = tmp.path();
-    /// std::fs::create_dir_all(base.join("etc/ouro"))?;
-    /// # use std::os::unix::fs::PermissionsExt;
-    /// # for d in ["", "etc", "etc/ouro"] {
-    /// #     std::fs::set_permissions(base.join(d), std::fs::Permissions::from_mode(0o755)).ok();
-    /// # }
-    /// let root = Root::fixture(&RealFs, base)?;
-    /// let owner = rustix::process::geteuid().as_raw();
-    /// let locks = LockDir::open(&RealFs, &root, std::path::Path::new("run/ouro/fs-locks"), owner)?;
+    /// let root = Root::system(&RealFs)?;
+    /// let locks = LockDir::system(&RealFs, &root)?; // `/run/ouro/fs-locks`, owned by root
     /// let dir = Dir::open_trusted(&RealFs, &root, std::path::Path::new("etc/ouro"), &locks)?;
-    /// assert_eq!(dir.trust(), DirTrust::Trusted { owner });
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// assert_eq!(dir.trust(), DirTrust::Trusted { owner: 0 });
+    /// # Ok::<(), ouro_config::fs::FsError>(())
     /// ```
     pub fn open_trusted<F: FsOps>(
         fs: &F,
@@ -231,7 +227,8 @@ impl Dir {
     /// # Writes
     ///
     /// Every write through the handle ([`stage`](super::stage), [`super::remove`],
-    /// [`super::discard_staged`]) first checks the directory itself, again under the lock:
+    /// [`super::discard_staged`]) first checks the directory itself, then again before the
+    /// lock file is opened and once more while its lock is held:
     ///
     /// - it must belong to the effective uid ([`FsUnsafeRule::UntrustedOwner`]) and must not
     ///   be writable by its group or others, sticky or not ([`FsUnsafeRule::OpenToOthers`]):
@@ -240,10 +237,12 @@ impl Dir {
     /// - the first write creates the lock file `.ouro.lock` (`0600`) in it and leaves it there
     ///   for good; it is never a write target ([`FsUnsafeRule::InvalidName`]). A `.ouro.lock`
     ///   of the effective uid that others can open or that has a second hard link (a restored
-    ///   backup, `cp -al`) is replaced by a fresh private one, under its own lock and only if
-    ///   nobody holds it; otherwise, and for a symlink, a directory or another uid's file, the
-    ///   write fails with [`FsError::Unsafe`] naming the lock file, and removing that file
-    ///   lets the next write recreate it.
+    ///   backup, `cp -al`) is replaced by a fresh private one, under its own lock, only if
+    ///   nobody holds it and only if that loses no data: the file is empty, or another link
+    ///   keeps its bytes. A writer that finds it held (another writer repairing it) retries
+    ///   within the [`LockPolicy`]. Otherwise (still held, a non-empty file with one link, a
+    ///   symlink, a directory or another uid's file) the write fails with [`FsError::Unsafe`]
+    ///   naming the lock file, and moving that file away lets the next write recreate it.
     ///
     /// ```
     /// use ouro_config::fs::{Dir, Expect, RealFs, WriteOpts, atomic_replace};

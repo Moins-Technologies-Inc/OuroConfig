@@ -6,9 +6,12 @@
 //!
 //! - User trust ([`super::Dir::open_user`], [`super::Dir::create_user`]; never for root,
 //!   review B2-m1): the directory's own lock file `.ouro.lock`, created `0600` by the user in
-//!   a directory the user owns and nobody else can write. It stays there for good; a
+//!   a directory the user owns and nobody else can write, checked before the lock file is
+//!   opened and again once its lock is held (review R3-3). It stays there for good; a
 //!   `.ouro.lock` of the user that others can open or that has a second link is replaced by
-//!   a fresh one when nobody holds it (review R2-1).
+//!   a fresh one when nobody holds it and it is empty or hard-linked (review R2-1, R3-1); a
+//!   non-empty one with a single link is refused, never deleted. A writer that finds the bad file busy (another
+//!   writer repairing it) retries within its [`LockPolicy`], then fails closed (review R3-6).
 //! - Trusted writes ([`super::Dir::open_trusted`]): `<dev>-<ino>.lock` (the target directory's
 //!   device and inode in hex) in a [`LockDir`] that only the trusted owner can write, created
 //!   `0600`. Nobody else can open it, so nobody else can lock it.
@@ -69,7 +72,8 @@ const LOCK_FLAGS: OFlags = OFlags::RDONLY
 /// take their lock before failing with [`FsError::Lock`].
 ///
 /// Each attempt is a non-blocking `flock(LOCK_EX | LOCK_NB)`, which changes nothing when it
-/// fails, so retrying it is idempotent (E15). The policy is bounded (review B-m6): 1 to
+/// fails, so retrying it is idempotent (E15). The same attempts also bound the re-opens of a
+/// User lock file that a repair replaced and the waits for a busy repair (review R3-6). The policy is bounded (review B-m6): 1 to
 /// 10 000 attempts, 1 ms to 1 s apart, at most 60 s in total. Callers fill it from their own
 /// TOML settings and get [`FsError::InvalidLockPolicy`] outside those bounds.
 ///
@@ -243,7 +247,8 @@ pub(crate) struct DirLock<'a, F: FsOps> {
 }
 
 impl<'a, F: FsOps> DirLock<'a, F> {
-    /// Take the lock, retried per [`Dir::lock_policy`], or fail with [`FsError::Lock`].
+    /// Take the lock, retried per [`Dir::lock_policy`], or fail with [`FsError::Lock`] (or the
+    /// [`FsError::Unsafe`] of a refused lock file or User directory).
     pub(crate) fn acquire(fs: &'a F, dir: &'a Dir) -> Result<Self, FsError> {
         Self::acquire_with(fs, dir, dir.lock_policy().attempts())
     }
@@ -254,18 +259,21 @@ impl<'a, F: FsOps> DirLock<'a, F> {
     }
 
     fn acquire_with(fs: &'a F, dir: &'a Dir, attempts: u32) -> Result<Self, FsError> {
-        let (mut fd, mut stat) = open_lock_file(fs, dir)?;
-        let backoff = dir.lock_policy().backoff();
-        let attempts = attempts.max(1);
-        let mut attempt = 1;
+        let mut tries = Attempts::new(attempts, dir.lock_policy().backoff());
+        let (mut fd, mut stat) = open_lock_file(fs, dir, &mut tries)?;
         loop {
             match fs.flock(fd.as_fd(), FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) if still_named(fs, dir, &stat)? => return Ok(Self { fs, dir, fd }),
-                Ok(()) if attempt < attempts => {
+                Ok(()) if still_named(fs, dir, &stat)? => {
+                    if matches!(dir.kind(), DirKind::User) {
+                        // Once more while the lock is held (review R3-3, B3-n1).
+                        check_user_dir(fs, dir, FsOp::Lock)?;
+                    }
+                    return Ok(Self { fs, dir, fd });
+                }
+                Ok(()) if tries.next(false) => {
                     // A repair replaced the lock file after it was opened: lock the new one.
-                    tracing::debug!(path = %dir.path().display(), attempt, "fs.lock_file_replaced");
-                    (fd, stat) = open_lock_file(fs, dir)?;
-                    attempt += 1;
+                    tracing::debug!(path = %dir.path().display(), attempt = tries.used, "fs.lock_file_replaced");
+                    (fd, stat) = open_lock_file(fs, dir, &mut tries)?;
                 }
                 Ok(()) => {
                     return Err(FsError::Lock {
@@ -274,13 +282,11 @@ impl<'a, F: FsOps> DirLock<'a, F> {
                         source: io::Error::from(io::ErrorKind::WouldBlock),
                     });
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempt < attempts => {
-                    tracing::debug!(path = %dir.path().display(), attempt, "fs.lock_busy");
-                    std::thread::sleep(backoff);
-                    attempt += 1;
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && tries.next(true) => {
+                    tracing::debug!(path = %dir.path().display(), attempt = tries.used, "fs.lock_busy");
                 }
                 Err(error) => {
-                    tracing::warn!(path = %dir.path().display(), attempt, %error, "fs.lock_failed");
+                    tracing::warn!(path = %dir.path().display(), attempt = tries.used, %error, "fs.lock_failed");
                     return Err(FsError::Lock {
                         path: dir.path().to_path_buf(),
                         op: FsOp::Lock,
@@ -289,6 +295,39 @@ impl<'a, F: FsOps> DirLock<'a, F> {
                 }
             }
         }
+    }
+}
+
+/// The attempts of one lock acquisition, shared by its `flock` retries, the re-opens after a
+/// replaced lock file and the repair retries (review R3-6, B3-n2), so the whole acquisition
+/// stays inside one [`LockPolicy`]. Each retried step is a non-blocking `flock`, a re-open or
+/// an `fstatat`, which change nothing when they fail: idempotent local steps (E15).
+struct Attempts {
+    used: u32,
+    max: u32,
+    backoff: Duration,
+}
+
+impl Attempts {
+    fn new(max: u32, backoff: Duration) -> Self {
+        Self {
+            used: 1,
+            max: max.max(1),
+            backoff,
+        }
+    }
+
+    /// Take one more attempt, after the policy's backoff when `pause`; `false` when none is
+    /// left.
+    fn next(&mut self, pause: bool) -> bool {
+        if self.used >= self.max {
+            return false;
+        }
+        self.used += 1;
+        if pause {
+            std::thread::sleep(self.backoff);
+        }
+        true
     }
 }
 
@@ -314,7 +353,12 @@ fn still_named<F: FsOps>(fs: &F, dir: &Dir, held: &Stat) -> Result<bool, FsError
 }
 
 /// Open (creating it if needed) and check the lock file of `dir`; returns it with its `fstat`.
-fn open_lock_file<F: FsOps>(fs: &F, dir: &Dir) -> Result<(OwnedFd, Stat), FsError> {
+/// A repair that finds the bad file busy or replaced uses an attempt of `tries`.
+fn open_lock_file<F: FsOps>(
+    fs: &F,
+    dir: &Dir,
+    tries: &mut Attempts,
+) -> Result<(OwnedFd, Stat), FsError> {
     let refuse = |path: &Path, rule| FsError::Unsafe {
         path: path.to_path_buf(),
         op: FsOp::Lock,
@@ -329,13 +373,26 @@ fn open_lock_file<F: FsOps>(fs: &F, dir: &Dir) -> Result<(OwnedFd, Stat), FsErro
             let mut repaired = false;
             loop {
                 let (fd, stat) = open_lock(fs, dir.as_fd(), USER_LOCK_NAME, &path)?;
-                match check_lock_file(&stat, &path, |uid| uid == euid) {
+                let refused = match check_lock_file(&stat, &path, |uid| uid == euid) {
                     Ok(()) => return Ok((fd, stat)),
-                    Err(error) if !repaired && repairable(&stat, euid) => {
-                        repair_user_lock(fs, dir, &fd, &stat, &path, error)?;
-                        repaired = true;
+                    Err(error) => error,
+                };
+                if repaired || !repairable(&stat, euid, &path) {
+                    return Err(refused);
+                }
+                match repair_user_lock(fs, dir, &fd, &stat, &path, euid)? {
+                    Repair::Done => repaired = true,
+                    Repair::Moved if tries.next(false) => {}
+                    Repair::Busy if tries.next(true) => {}
+                    Repair::Moved | Repair::Busy => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            remedy = "remove the lock file once nothing holds it",
+                            "fs.lock_file_repair_busy"
+                        );
+                        return Err(refused);
                     }
-                    Err(error) => return Err(error),
+                    Repair::Kept => return Err(refused),
                 }
             }
         }
@@ -355,47 +412,78 @@ fn open_lock_file<F: FsOps>(fs: &F, dir: &Dir) -> Result<(OwnedFd, Stat), FsErro
     }
 }
 
-/// A User lock file that fails [`check_lock_file`] only for its mode or link count: a regular
-/// file of the effective uid (review R2-1).
-fn repairable(stat: &Stat, euid: u32) -> bool {
-    FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_uid == euid
+/// A User lock file that fails [`check_lock_file`] only for its mode or link count, and
+/// whose removal loses no data (review R2-1, R3-1): a regular file of the effective uid that
+/// is empty (every lock file this crate creates is) or has another link that keeps its
+/// bytes. A non-empty file with one link is not ours to delete: it stays refused, logged
+/// with the remedy.
+fn repairable(stat: &Stat, euid: u32, path: &Path) -> bool {
+    let ours =
+        FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_uid == euid;
+    let lossless = stat.st_size == 0 || stat.st_nlink > 1;
+    if ours && !lossless {
+        tracing::warn!(
+            path = %path.display(),
+            size = stat.st_size,
+            remedy = "move the file away; the next write creates a fresh lock file",
+            "fs.lock_file_not_empty"
+        );
+    }
+    ours && lossless
+}
+
+/// Outcome of one [`repair_user_lock`].
+enum Repair {
+    /// The bad file was unlinked: the next open creates a fresh private one.
+    Done,
+    /// The name no longer points at the bad file (another writer repaired it): open again.
+    Moved,
+    /// Someone holds the bad file (another writer repairing it, or any holder): retry later.
+    Busy,
+    /// Under the lock the file is no longer [`repairable`]: keep it and refuse.
+    Kept,
 }
 
 /// Replace a [`repairable`] `.ouro.lock` (open to others, or hard-linked) by unlinking it, so
 /// the next open creates a fresh private one (review R2-1).
 ///
 /// Safe against other Ouro writers: none ever locks a refused file, and the unlink happens
-/// only while this call holds `LOCK_EX` on the refused inode and after checking that the name
-/// still points at it, so two repairs cannot both unlink, and a writer that opened the old
-/// inode notices the replacement under its lock ([`still_named`]) and retries. A refused file
-/// that someone holds is left alone and `refused` is returned: it names the file.
+/// only while this call holds `LOCK_EX` on the refused inode, after checking that the name
+/// still points at it and that the inode is still empty or hard-linked (review R3-1), so two
+/// repairs cannot both unlink, no bytes are lost, and a writer that opened the old inode
+/// notices the replacement under its lock ([`still_named`]) and retries. A busy or replaced
+/// file is reported to the caller, which retries within its [`LockPolicy`] (review R3-6).
 fn repair_user_lock<F: FsOps>(
     fs: &F,
     dir: &Dir,
     fd: &OwnedFd,
     stat: &Stat,
     path: &Path,
-    refused: FsError,
-) -> Result<(), FsError> {
+    euid: u32,
+) -> Result<Repair, FsError> {
     match fs.flock(fd.as_fd(), FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            tracing::warn!(
-                path = %path.display(),
-                remedy = "remove the lock file once nothing holds it",
-                "fs.lock_file_repair_busy"
-            );
-            return Err(refused);
+            let moved = !still_named(fs, dir, stat)?;
+            tracing::debug!(path = %path.display(), moved, "fs.lock_file_repair_waits");
+            return Ok(if moved { Repair::Moved } else { Repair::Busy });
         }
         Err(error) => return Err(map_io(path.to_path_buf(), FsOp::Lock, error)),
     }
-    if still_named(fs, dir, stat)? {
-        fs.unlinkat(dir.as_fd(), USER_LOCK_NAME)
-            .map_err(|e| map_io(path.to_path_buf(), FsOp::Lock, e))?;
-        tracing::warn!(path = %path.display(), error = %refused, "fs.lock_file_repaired");
+    if !still_named(fs, dir, stat)? {
+        return Ok(Repair::Moved);
     }
+    let now = fs
+        .fstat(fd.as_fd())
+        .map_err(|e| map_io(path.to_path_buf(), FsOp::Lock, e))?;
+    if !repairable(&now, euid, path) {
+        return Ok(Repair::Kept);
+    }
+    fs.unlinkat(dir.as_fd(), USER_LOCK_NAME)
+        .map_err(|e| map_io(path.to_path_buf(), FsOp::Lock, e))?;
+    tracing::warn!(path = %path.display(), "fs.lock_file_repaired");
     // Closing `fd` (by the caller) releases the refused inode.
-    Ok(())
+    Ok(Repair::Done)
 }
 
 /// Open the lock file `name` in `parent` (created `0600` if missing) and `fstat` it. A
