@@ -1,0 +1,54 @@
+[package]
+name = "ouro-config"
+version = "0.1.0"
+description = "Layered typed configuration and the shared atomic filesystem writer for OuroCore"
+edition = "2024"
+rust-version = "1.100"
+license = "LicenseRef-Proprietary"
+publish = false
+
+[lib]
+name = "ouro_config"
+path = "src/lib.rs"
+
+# Features (CORE-003 section 1, acceptance 11). `watch` and `schema` arrive in a later slice.
+[features]
+default = ["fs", "store"]
+# The shared atomic writer: rustix + tracing + sha2 only (root-helper footprint, acceptance 11).
+fs = ["dep:rustix", "dep:sha2", "dep:tracing"]
+# Layered typed store (`Trust::User` / `Trust::System`, `section!`); no schemars, no serde_json.
+store = ["fs", "dep:serde", "dep:toml_edit", "dep:thiserror"]
+# `fs::Root::fixture` and `SystemRoot::fixture` for hermetic tests. Enabled only through the
+# dev-dependency below; a shipped package never enables it.
+fixture-root = ["fs"]
+# Capture `DevBacktrace` in release builds too.
+error-trace = []
+
+[dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "rand", "system"], optional = true }
+serde = { version = "1.0.229", default-features = false, features = ["std", "derive"], optional = true }
+sha2 = { version = "0.11.1", default-features = false, optional = true }
+thiserror = { version = "2.0.21", default-features = false, features = ["std"], optional = true }
+toml_edit = { version = "0.25.19", default-features = false, features = ["parse", "display", "serde"], optional = true }
+tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
+
+[dev-dependencies]
+# The crate itself with `fixture-root`, so integration tests can build fixture roots.
+ouro-config = { path = ".", features = ["fixture-root"] }
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+
+[lints.cargo]
+unused_dependencies = "deny"

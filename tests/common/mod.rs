@@ -1,0 +1,188 @@
+//! Shared test helpers: temp fixtures and a recording, fault-injecting `FsOps` wrapper.
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "test helpers; each test binary uses a different subset"
+)]
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+
+use ouro_config::fs::{
+    FlockOperation, FsOps, Gid, Mode, OFlags, RealFs, RenameFlags, ResolveFlags, Stat, Uid,
+};
+
+/// A fresh temp dir under `$TMPDIR`.
+pub fn tmp() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+/// Uid owning files this process creates.
+pub fn my_uid(dir: &Path) -> u32 {
+    std::fs::metadata(dir).unwrap().uid()
+}
+
+/// Gid owning files this process creates.
+pub fn my_gid(dir: &Path) -> u32 {
+    std::fs::metadata(dir).unwrap().gid()
+}
+
+/// Write `content` to `path`, creating parents.
+pub fn write(path: &Path, content: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+/// Set the permission bits of `path`.
+pub fn chmod(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Permission bits of `path` (no symlink follow).
+pub fn mode_of(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path).unwrap().mode() & 0o7777
+}
+
+/// Sorted entry names of `dir`.
+pub fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
+/// `FsOps` wrapper over `RealFs` that records every call and can inject failures.
+#[derive(Default)]
+pub struct RecFs {
+    /// Names of the calls made, in order.
+    pub calls: RefCell<Vec<&'static str>>,
+    /// Fail the call with this 0-based index (any operation) with `EIO`.
+    pub fail_at: Cell<Option<usize>>,
+    /// Fail every call of this operation with this errno.
+    pub fail_op: RefCell<Option<(&'static str, i32)>>,
+    /// Fail `fsync` of directories only, with `EIO`.
+    pub fail_dir_fsync: Cell<bool>,
+    /// Report this owner uid from `fstat` for descriptors opened by this final name.
+    pub fake_owner: RefCell<Option<(CString, u32)>>,
+    faked_fds: RefCell<HashMap<RawFd, u32>>,
+}
+
+impl RecFs {
+    /// Number of calls of operation `op` so far.
+    pub fn count(&self, op: &str) -> usize {
+        self.calls.borrow().iter().filter(|c| **c == op).count()
+    }
+
+    fn enter(&self, op: &'static str) -> io::Result<()> {
+        let index = {
+            let mut calls = self.calls.borrow_mut();
+            calls.push(op);
+            calls.len() - 1
+        };
+        if self.fail_at.get() == Some(index) {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        if let Some((fail, errno)) = *self.fail_op.borrow() {
+            if fail == op {
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FsOps for RecFs {
+    fn openat2(
+        &self,
+        dir: BorrowedFd<'_>,
+        path: &CStr,
+        flags: OFlags,
+        mode: Mode,
+        resolve: ResolveFlags,
+    ) -> io::Result<OwnedFd> {
+        self.enter("openat2")?;
+        let fd = RealFs.openat2(dir, path, flags, mode, resolve)?;
+        if let Some((name, uid)) = &*self.fake_owner.borrow() {
+            let last = path
+                .to_bytes()
+                .rsplit(|b| *b == b'/')
+                .next()
+                .unwrap_or_default();
+            if last == name.to_bytes() {
+                self.faked_fds.borrow_mut().insert(fd.as_raw_fd(), *uid);
+            }
+        }
+        Ok(fd)
+    }
+    fn write_all(&self, fd: BorrowedFd<'_>, buf: &[u8]) -> io::Result<()> {
+        self.enter("write_all")?;
+        RealFs.write_all(fd, buf)
+    }
+    fn fsync(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        self.enter("fsync")?;
+        if self.fail_dir_fsync.get() && RealFs.fstat(fd)?.st_mode & 0o170000 == 0o040000 {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        RealFs.fsync(fd)
+    }
+    fn fchmod(&self, fd: BorrowedFd<'_>, mode: Mode) -> io::Result<()> {
+        self.enter("fchmod")?;
+        RealFs.fchmod(fd, mode)
+    }
+    fn fchown(&self, fd: BorrowedFd<'_>, uid: Option<Uid>, gid: Option<Gid>) -> io::Result<()> {
+        self.enter("fchown")?;
+        RealFs.fchown(fd, uid, gid)
+    }
+    fn fstatat_nofollow(&self, dir: BorrowedFd<'_>, name: &CStr) -> io::Result<Option<Stat>> {
+        self.enter("fstatat_nofollow")?;
+        RealFs.fstatat_nofollow(dir, name)
+    }
+    fn renameat(
+        &self,
+        dir: BorrowedFd<'_>,
+        from: &CStr,
+        to: &CStr,
+        flags: RenameFlags,
+    ) -> io::Result<()> {
+        self.enter("renameat")?;
+        RealFs.renameat(dir, from, to, flags)
+    }
+    fn unlinkat(&self, dir: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
+        self.enter("unlinkat")?;
+        RealFs.unlinkat(dir, name)
+    }
+    fn read_to_end(&self, fd: BorrowedFd<'_>, buf: &mut Vec<u8>, cap: u64) -> io::Result<()> {
+        self.enter("read_to_end")?;
+        RealFs.read_to_end(fd, buf, cap)
+    }
+    fn flock(&self, fd: BorrowedFd<'_>, op: FlockOperation) -> io::Result<()> {
+        self.enter("flock")?;
+        RealFs.flock(fd, op)
+    }
+    fn mkdirat(&self, dir: BorrowedFd<'_>, name: &CStr, mode: Mode) -> io::Result<()> {
+        self.enter("mkdirat")?;
+        RealFs.mkdirat(dir, name, mode)
+    }
+    fn read_dir_names(&self, dir: BorrowedFd<'_>, out: &mut Vec<CString>) -> io::Result<()> {
+        self.enter("read_dir_names")?;
+        RealFs.read_dir_names(dir, out)
+    }
+    fn fstat(&self, fd: BorrowedFd<'_>) -> io::Result<Stat> {
+        self.enter("fstat")?;
+        let mut stat = RealFs.fstat(fd)?;
+        if let Some(uid) = self.faked_fds.borrow().get(&fd.as_raw_fd()) {
+            stat.st_uid = *uid;
+        }
+        Ok(stat)
+    }
+}

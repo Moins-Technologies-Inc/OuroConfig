@@ -1,0 +1,267 @@
+//! Layout roots ([`Root`]) and directory handles ([`Dir`]) resolved without symlink traversal.
+
+use std::ffi::{CStr, CString};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+
+use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
+
+use super::error::{FsError, FsOp, FsUnsafeRule, map_io};
+use super::ops::FsOps;
+use super::writer::ModeSpec;
+
+/// Flags for every directory open: read-only directory descriptor, no symlink follow on the last
+/// component, close-on-exec.
+pub(crate) const DIR_FLAGS: OFlags = OFlags::DIRECTORY
+    .union(OFlags::RDONLY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// Resolution for everything beneath a root or a directory handle (R2).
+pub(crate) const BENEATH: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS);
+
+/// Default mode of directories created by [`Dir::create_user`] with [`ModeSpec::Preserve`].
+const DEFAULT_DIR_MODE: u32 = 0o700;
+
+/// Layout root every safe resolution starts from: `/` in production, a fixture directory in tests.
+///
+/// ```
+/// use ouro_config::fs::{RealFs, Root};
+/// let root = Root::system(&RealFs)?;
+/// assert_eq!(root.display_root(), std::path::Path::new("/"));
+/// # Ok::<(), ouro_config::fs::FsError>(())
+/// ```
+#[derive(Debug)]
+pub struct Root {
+    fd: OwnedFd,
+    display_path: PathBuf,
+}
+
+impl Root {
+    /// Open the system root `/` (`RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`).
+    pub fn system<F: FsOps>(fs: &F) -> Result<Self, FsError> {
+        let fd = fs
+            .openat2(
+                rustix::fs::CWD,
+                c"/",
+                DIR_FLAGS,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+            )
+            .map_err(|e| map_io(PathBuf::from("/"), FsOp::OpenRoot, e))?;
+        Ok(Self {
+            fd,
+            display_path: PathBuf::from("/"),
+        })
+    }
+
+    /// Open the absolute directory `path` as a fixture root for hermetic tests.
+    ///
+    /// Only with feature `fixture-root` (enabled through dev-dependencies; never in a shipped
+    /// package). Symlinked ancestors of the fixture itself are followed; everything resolved
+    /// beneath it is not.
+    #[cfg(feature = "fixture-root")]
+    pub fn fixture<F: FsOps>(fs: &F, path: &Path) -> Result<Self, FsError> {
+        let c_path = absolute_cstring(path, FsOp::OpenRoot)?;
+        let fd = fs
+            .openat2(
+                rustix::fs::CWD,
+                &c_path,
+                DIR_FLAGS,
+                Mode::empty(),
+                ResolveFlags::NO_MAGICLINKS,
+            )
+            .map_err(|e| map_io(path.to_path_buf(), FsOp::OpenRoot, e))?;
+        Ok(Self {
+            fd,
+            display_path: path.to_path_buf(),
+        })
+    }
+
+    /// Borrow the root directory descriptor.
+    #[must_use]
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    /// Path of this root for diagnostics (`/` or the fixture path).
+    #[must_use]
+    pub fn display_root(&self) -> &Path {
+        &self.display_path
+    }
+}
+
+/// An open directory: the anchor of every staged write, removal and read-back.
+///
+/// Its path is kept for logs and errors only (root-relative for [`Dir::open_beneath`]).
+#[derive(Debug)]
+pub struct Dir {
+    fd: OwnedFd,
+    path: PathBuf,
+}
+
+impl Dir {
+    /// Open `rel` beneath `root` with `openat2(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+    /// RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`.
+    ///
+    /// `rel` is relative to the root (`/etc/ouro` becomes `etc/ouro`); an empty `rel` opens the
+    /// root itself. `..`, `.`, an absolute path and NUL bytes are refused before the call, and
+    /// any symlinked component fails with [`FsError::Unsafe`]. Callers pass canonical paths:
+    /// `/bin`, `/sbin`, `/lib`, `/lib64` and `/usr/sbin` are symlinks on Arch and are refused.
+    ///
+    /// ```
+    /// use ouro_config::fs::{Dir, RealFs, Root};
+    /// let root = Root::system(&RealFs)?;
+    /// let err = Dir::open_beneath(&RealFs, &root, std::path::Path::new("../etc")).unwrap_err();
+    /// assert!(matches!(err, ouro_config::fs::FsError::Unsafe { .. }));
+    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// ```
+    pub fn open_beneath<F: FsOps>(fs: &F, root: &Root, rel: &Path) -> Result<Self, FsError> {
+        let c_rel = relative_cstring(rel)?;
+        let fd = fs
+            .openat2(root.as_fd(), &c_rel, DIR_FLAGS, Mode::empty(), BENEATH)
+            .map_err(|e| map_io(rel.to_path_buf(), FsOp::OpenDir, e))?;
+        Ok(Self {
+            fd,
+            path: rel.to_path_buf(),
+        })
+    }
+
+    /// Open the absolute user directory `abs` (User trust store writes under XDG directories).
+    ///
+    /// `RESOLVE_NO_MAGICLINKS` only: a symlinked parent such as `~/.config` is followed; write
+    /// targets inside are still checked with `fstatat(AT_SYMLINK_NOFOLLOW)` at commit.
+    ///
+    /// ```
+    /// use ouro_config::fs::{Dir, RealFs};
+    /// let dir = Dir::open_user(&RealFs, &std::env::temp_dir())?;
+    /// assert!(dir.path().is_absolute());
+    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// ```
+    pub fn open_user<F: FsOps>(fs: &F, abs: &Path) -> Result<Self, FsError> {
+        let c_abs = absolute_cstring(abs, FsOp::OpenDir)?;
+        let fd = fs
+            .openat2(
+                rustix::fs::CWD,
+                &c_abs,
+                OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::NO_MAGICLINKS,
+            )
+            .map_err(|e| map_io(abs.to_path_buf(), FsOp::OpenDir, e))?;
+        Ok(Self {
+            fd,
+            path: abs.to_path_buf(),
+        })
+    }
+
+    /// Create the missing trailing components of the absolute user path `abs` at `mode`.
+    ///
+    /// Existing leading components are opened like [`Dir::open_user`] (a symlinked `~/.config`
+    /// is followed). Each created component is made with `mkdirat`, set to the exact mode with
+    /// `fchmod` (umask-proof), and its parent is `fsync`ed. An existing final component that is
+    /// a symlink is refused, and components created here are re-opened without following
+    /// symlinks, so a racing symlink is refused too. [`ModeSpec::Preserve`] means `0700`.
+    ///
+    /// ```
+    /// use ouro_config::fs::{Dir, ModeSpec, RealFs};
+    /// let base = std::env::temp_dir().join(format!("ouro-doc-{}", std::process::id()));
+    /// let dir = Dir::create_user(&RealFs, &base.join("a/b"), ModeSpec::Exact(0o700))?;
+    /// assert!(dir.path().ends_with("a/b"));
+    /// # std::fs::remove_dir_all(&base).ok();
+    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// ```
+    pub fn create_user<F: FsOps>(fs: &F, abs: &Path, mode: ModeSpec) -> Result<Self, FsError> {
+        let _ = (fs, mode, DEFAULT_DIR_MODE, FileType::Directory);
+        let _ = absolute_cstring(abs, FsOp::CreateDir)?;
+        Err(FsError::Io {
+            path: abs.to_path_buf(),
+            op: FsOp::CreateDir,
+            source: std::io::Error::other("not implemented yet (RED)"),
+        })
+    }
+
+    /// Borrow the directory descriptor.
+    #[must_use]
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    /// Path of this directory for diagnostics and errors.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Duplicate the descriptor (shares the open file description, and so its `flock`).
+    pub(crate) fn try_clone(&self) -> Result<Self, FsError> {
+        let fd = self
+            .fd
+            .try_clone()
+            .map_err(|e| map_io(self.path.clone(), FsOp::OpenDir, e))?;
+        Ok(Self {
+            fd,
+            path: self.path.clone(),
+        })
+    }
+}
+
+/// Convert a root-relative path into a `CString`, refusing absolute paths, `..`, `.` and NUL.
+fn relative_cstring(rel: &Path) -> Result<CString, FsError> {
+    let unsafe_path = |rule| FsError::Unsafe {
+        path: rel.to_path_buf(),
+        op: FsOp::OpenDir,
+        rule,
+    };
+    for component in rel.components() {
+        match component {
+            Component::Normal(_) => {}
+            Component::ParentDir => return Err(unsafe_path(FsUnsafeRule::ParentTraversal)),
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(unsafe_path(FsUnsafeRule::AbsolutePath));
+            }
+            Component::CurDir => return Err(unsafe_path(FsUnsafeRule::InvalidName)),
+        }
+    }
+    let bytes = rel.as_os_str().as_bytes();
+    let bytes = if bytes.is_empty() { b"." } else { bytes };
+    CString::new(bytes).map_err(|_| unsafe_path(FsUnsafeRule::NulByte))
+}
+
+/// Convert an absolute path into a `CString`, refusing relative paths, `..` and NUL.
+pub(crate) fn absolute_cstring(abs: &Path, op: FsOp) -> Result<CString, FsError> {
+    let unsafe_path = |rule| FsError::Unsafe {
+        path: abs.to_path_buf(),
+        op,
+        rule,
+    };
+    if !abs.is_absolute() {
+        return Err(unsafe_path(FsUnsafeRule::ExpectedAbsolutePath));
+    }
+    if abs.components().any(|c| c == Component::ParentDir) {
+        return Err(unsafe_path(FsUnsafeRule::ParentTraversal));
+    }
+    CString::new(abs.as_os_str().as_bytes()).map_err(|_| unsafe_path(FsUnsafeRule::NulByte))
+}
+
+/// Validate a single file name: non-empty, no `/`, not `.` or `..` (NUL cannot occur in a `CStr`).
+pub(crate) fn check_name(dir: &Dir, name: &CStr, op: FsOp) -> Result<(), FsError> {
+    let bytes = name.to_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(FsError::Unsafe {
+            path: join(dir, name),
+            op,
+            rule: FsUnsafeRule::InvalidName,
+        });
+    }
+    Ok(())
+}
+
+/// `dir/name` for diagnostics.
+pub(crate) fn join(dir: &Dir, name: &CStr) -> PathBuf {
+    dir.path()
+        .join(std::ffi::OsStr::from_bytes(name.to_bytes()))
+}

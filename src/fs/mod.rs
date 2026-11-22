@@ -1,0 +1,38 @@
+//! The one atomic writer of OuroHub and its safe directory traversal (CORE-003c, ruling R2).
+//!
+//! Every syscall goes through the [`FsOps`] seam; [`RealFs`] implements it with safe `rustix`
+//! wrappers (no `unsafe`, E14). Privileged writers (CORE-009) and System trust resolve every
+//! path with [`Dir::open_beneath`] from a [`Root`]; User-trust store writes use
+//! [`Dir::open_user`]. A write is two-phase: [`stage`] then [`Staged::commit`] with an
+//! [`Expect`] precondition checked under the directory `flock`.
+//!
+//! ```
+//! use ouro_config::fs::{Dir, Expect, ModeSpec, RealFs, WriteOpts, atomic_replace};
+//! let base = std::env::temp_dir().join(format!("ouro-fs-doc-{}", std::process::id()));
+//! let dir = Dir::create_user(&RealFs, &base, ModeSpec::Exact(0o700))?;
+//! let done = atomic_replace(&RealFs, &dir, c"a.toml", b"a = 1\n", &WriteOpts::default(), &Expect::Absent)?;
+//! assert!(done.durable);
+//! assert_eq!(std::fs::read(base.join("a.toml")).ok().as_deref(), Some(&b"a = 1\n"[..]));
+//! # std::fs::remove_dir_all(&base).ok();
+//! # Ok::<(), ouro_config::fs::FsError>(())
+//! ```
+
+mod dir;
+mod error;
+mod ops;
+mod recover;
+mod writer;
+
+pub use dir::{Dir, Root};
+pub use error::{FsError, FsOp, FsUnsafeRule};
+pub use ops::{
+    FlockOperation, FsOps, Gid, Mode, OFlags, RealFs, RenameFlags, ResolveFlags, Stat, Uid,
+};
+pub use recover::{discard_staged, fsync_dir, read_back, remove, staged_files};
+pub use writer::{
+    Committed, Durability, Expect, Fingerprint, ModeSpec, OwnerSpec, StageTag, Staged, TxId,
+    WriteOpts, atomic_replace, fingerprint, stage,
+};
+
+pub(crate) use dir::{BENEATH, absolute_cstring};
+pub(crate) use error::map_io;
