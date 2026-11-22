@@ -23,7 +23,7 @@ mod ops;
 mod recover;
 mod writer;
 
-pub use dir::{Dir, Root};
+pub use dir::{Dir, LockPolicy, Root};
 pub use error::{FsError, FsOp, FsUnsafeRule};
 pub use ops::{
     FlockOperation, FsOps, Gid, Mode, OFlags, RealFs, RenameFlags, ResolveFlags, Stat, Uid,

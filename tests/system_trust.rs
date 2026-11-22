@@ -350,6 +350,38 @@ fn the_host_layer_is_read_below_the_system_files() {
 }
 
 #[test]
+fn an_uppercase_hostname_reads_the_lowercase_host_file() {
+    let t = fixture();
+    write(
+        &t.path().join("etc/ouro/hosts/box1.toml"),
+        "[privileged]\nn = 7\n",
+    );
+    chmod(&t.path().join("etc/ouro/hosts"), 0o755);
+    chmod(&t.path().join("etc/ouro/hosts/box1.toml"), 0o644);
+    let (store, warnings) = open_as(&RealFs, t.path(), PRIV, Some("BOX1")).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(*store.get::<Privileged>().unwrap().n(), 7);
+    let winner = store
+        .explain(&KeyPath::parse("privileged.n").unwrap())
+        .unwrap()
+        .winner
+        .unwrap();
+    assert_eq!(
+        winner.source,
+        Source::File(PathBuf::from("/etc/ouro/hosts/box1.toml"))
+    );
+}
+
+/// The lowercase `uname` node name, as the host layer uses it.
+fn uname_host() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_str()
+        .unwrap()
+        .to_ascii_lowercase()
+}
+
+#[test]
 fn an_unsafe_hostname_skips_the_host_layer_with_a_warning() {
     for bad in ["../x", "a/b"] {
         let t = fixture();
@@ -422,18 +454,35 @@ fn child_system_trust_ignores_the_environment() {
     let Some(root) = std::env::var_os("OURO_TEST_FIXTURE") else {
         return;
     };
-    let (store, warnings) = open_as(&RealFs, Path::new(&root), PRIV, None).unwrap();
+    let root = Path::new(&root);
+    let sys = SystemRoot::fixture(&RealFs, root, my_uid(root))
+        .unwrap()
+        .with_uname_hostname();
+    let (store, warnings) =
+        Store::open_with(&RealFs, &OpenOptions::system(PRIV, sys), &registry()).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     let p = store.get::<Privileged>().unwrap();
+    // `n = 7` comes from the host file of the `uname` node name; `OURO_HOST`'s file says 8.
     assert_eq!(
         (p.a().as_str(), p.b().as_str(), *p.n()),
-        ("system", "app", 5)
+        ("system", "app", 7)
     );
 }
 
 #[test]
 fn env_home_and_xdg_are_ignored() {
     let t = fixture();
+    let host = uname_host();
+    assert_ne!(
+        host, "box1",
+        "the test needs OURO_HOST to differ from the node name"
+    );
+    for (name, n) in [(host.as_str(), 7), ("box1", 8)] {
+        let file = t.path().join(format!("etc/ouro/hosts/{name}.toml"));
+        write(&file, &format!("[privileged]\nn = {n}\n"));
+        chmod(&file, 0o644);
+    }
+    chmod(&t.path().join("etc/ouro/hosts"), 0o755);
     let home = t.path().join("home");
     write(
         &home.join(".config/ouro/config.toml"),

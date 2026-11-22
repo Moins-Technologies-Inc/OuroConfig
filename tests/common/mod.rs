@@ -75,6 +75,14 @@ pub struct RecFs {
     /// Report this owner uid from `fstat` for descriptors opened by this final name.
     pub fake_owner: RefCell<Option<(CString, u32)>>,
     faked_fds: RefCell<HashMap<RawFd, u32>>,
+    /// Report this `(uid, gid)` from `fstatat_nofollow` for this name.
+    pub fake_ids: RefCell<Option<(CString, u32, u32)>>,
+    /// Every `fchown` request, as `(uid, gid)`.
+    pub fchowns: RefCell<Vec<(Option<u32>, Option<u32>)>>,
+    /// Record `fchown` but do not call it (succeeds).
+    pub fchown_noop: Cell<bool>,
+    /// Record `fchmod` but do not call it (succeeds).
+    pub fchmod_noop: Cell<bool>,
 }
 
 impl RecFs {
@@ -137,15 +145,31 @@ impl FsOps for RecFs {
     }
     fn fchmod(&self, fd: BorrowedFd<'_>, mode: Mode) -> io::Result<()> {
         self.enter("fchmod")?;
+        if self.fchmod_noop.get() {
+            return Ok(());
+        }
         RealFs.fchmod(fd, mode)
     }
     fn fchown(&self, fd: BorrowedFd<'_>, uid: Option<Uid>, gid: Option<Gid>) -> io::Result<()> {
         self.enter("fchown")?;
+        self.fchowns
+            .borrow_mut()
+            .push((uid.map(Uid::as_raw), gid.map(Gid::as_raw)));
+        if self.fchown_noop.get() {
+            return Ok(());
+        }
         RealFs.fchown(fd, uid, gid)
     }
     fn fstatat_nofollow(&self, dir: BorrowedFd<'_>, name: &CStr) -> io::Result<Option<Stat>> {
         self.enter("fstatat_nofollow")?;
-        RealFs.fstatat_nofollow(dir, name)
+        let mut stat = RealFs.fstatat_nofollow(dir, name)?;
+        if let (Some(found), Some((faked, uid, gid))) = (stat.as_mut(), &*self.fake_ids.borrow())
+            && faked.as_c_str() == name
+        {
+            found.st_uid = *uid;
+            found.st_gid = *gid;
+        }
+        Ok(stat)
     }
     fn renameat(
         &self,

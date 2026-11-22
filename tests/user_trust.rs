@@ -521,3 +521,74 @@ fn repair_refuses_when_the_file_changed_since_open() {
     );
     assert_eq!(names(&fx.path("config/ouro")), ["config.toml"]);
 }
+
+#[test]
+fn repair_of_a_refused_key_in_an_inline_table_keeps_its_valid_siblings() {
+    let fx = Fx::new();
+    let user = fx.put(
+        "config/ouro/config.toml",
+        "[lt]\nweights = { a = 1, b = \"bad\" } # keep me\nt = \"user\"\n",
+    );
+    let (store, warnings) = fx.open();
+    assert_eq!(broken(&warnings).len(), 1, "{warnings:?}");
+    assert_eq!(store.get::<Lt>().unwrap().weights().get("a"), Some(&1));
+    let outcome = store.repair(WritableLayer::User, |_| true).unwrap();
+    assert!(
+        matches!(outcome, RepairOutcome::Repaired { .. }),
+        "{outcome:?}"
+    );
+    let regenerated = std::fs::read_to_string(&user).unwrap();
+    let lines: Vec<&str> = regenerated.lines().collect();
+    assert_eq!(lines[0], "[lt]", "{regenerated}");
+    assert!(
+        lines[1].starts_with("# ouro: invalid (")
+            && lines[1].ends_with("): weights = { a = 1, b = \"bad\" } # keep me"),
+        "{regenerated}"
+    );
+    assert!(
+        lines[2].starts_with("weights = {")
+            && lines[2].contains("a = 1")
+            && !lines[2].contains('b')
+            && lines[2].ends_with("} # keep me"),
+        "{regenerated}"
+    );
+    assert_eq!(lines[3], "t = \"user\"", "{regenerated}");
+    let (store, warnings) = fx.open();
+    assert!(broken(&warnings).is_empty(), "{warnings:?}");
+    let lt = store.get::<Lt>().unwrap();
+    assert_eq!(lt.weights().get("a"), Some(&1), "{regenerated}");
+    assert_eq!(lt.t(), "user");
+}
+
+#[test]
+fn a_fifo_layer_file_is_unreadable_and_does_not_block() {
+    let fx = Fx::new();
+    let fifo = fx.path("config/ouro/config.toml");
+    std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    let dirs = fx.dirs.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let registry = Registry::builder().with::<Lt>().build().unwrap();
+        let opts = OpenOptions::user(ouro_config::app_name!("test"), dirs);
+        let _ = tx.send(Store::open(&opts, &registry).map(|(_, warnings)| warnings));
+    });
+    let warnings = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("Store::open blocked on a FIFO")
+        .unwrap();
+    assert!(
+        warnings.iter().any(|w| matches!(
+            w,
+            ConfigWarning::UnreadableLayer { layer: Layer::User, path, .. } if *path == fifo
+        )),
+        "{warnings:?}"
+    );
+}

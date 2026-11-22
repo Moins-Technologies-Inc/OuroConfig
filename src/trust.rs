@@ -77,6 +77,14 @@ impl SystemRoot {
         self
     }
 
+    /// Take the host name from `uname` like production does. Feature `fixture-root` only.
+    #[cfg(feature = "fixture-root")]
+    #[must_use]
+    pub fn with_uname_hostname(mut self) -> Self {
+        self.hostname = HostSource::Uname;
+        self
+    }
+
     /// The host name to use, before validation.
     pub(crate) fn raw_hostname(&self) -> Option<String> {
         match &self.hostname {
@@ -342,5 +350,29 @@ pub(crate) fn untrusted(path: &Path, rule: TrustRule) -> ConfigError {
         path: path.to_path_buf(),
         rule,
         backtrace: DevBacktrace::capture(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HostSource, SystemRoot};
+    use crate::fs::{RealFs, Root};
+
+    /// CORE-003 section 1: the host layer is selected by the lowercase `uname` node name, in
+    /// System trust as in User trust (review M4).
+    #[test]
+    fn the_uname_host_name_is_lowercased() {
+        let sys = SystemRoot {
+            root: Root::system(&RealFs).unwrap(),
+            expected_uid: 0,
+            hostname: HostSource::Uname,
+        };
+        let nodename = rustix::system::uname();
+        let expected = nodename
+            .nodename()
+            .to_str()
+            .ok()
+            .map(str::to_ascii_lowercase);
+        assert_eq!(sys.raw_hostname(), expected);
     }
 }

@@ -176,6 +176,12 @@ macro_rules! __ui {
 /// ```compile_fail
 /// const APP: ouro_config::AppName = ouro_config::app_name!("Not/Valid");
 /// ```
+///
+/// The reserved names `system` and `hosts` fail too:
+///
+/// ```compile_fail
+/// const APP: ouro_config::AppName = ouro_config::app_name!("system");
+/// ```
 #[macro_export]
 macro_rules! app_name {
     ($name:literal) => {

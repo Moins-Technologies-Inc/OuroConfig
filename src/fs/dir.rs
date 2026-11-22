@@ -4,6 +4,7 @@ use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
 
@@ -94,6 +95,35 @@ impl Root {
     }
 }
 
+/// How long [`super::Staged::commit`], [`super::remove`] and [`super::discard_staged`] try to
+/// take the directory `flock` before failing with [`FsError::Lock`].
+///
+/// Each attempt is a non-blocking `flock(LOCK_EX | LOCK_NB)`, which changes nothing when it
+/// fails, so retrying it is idempotent (E15). Callers fill it from their own TOML settings.
+///
+/// ```
+/// use ouro_config::fs::LockPolicy;
+/// let policy = LockPolicy::default();
+/// assert_eq!((policy.attempts, policy.backoff.as_millis()), (50, 20));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockPolicy {
+    /// Number of attempts (at least one is always made).
+    pub attempts: u32,
+    /// Pause between two attempts.
+    pub backoff: Duration,
+}
+
+impl Default for LockPolicy {
+    /// 50 attempts, 20 ms apart: about one second in total.
+    fn default() -> Self {
+        Self {
+            attempts: 50,
+            backoff: Duration::from_millis(20),
+        }
+    }
+}
+
 /// An open directory: the anchor of every staged write, removal and read-back.
 ///
 /// Its path is kept for logs and errors only (root-relative for [`Dir::open_beneath`]).
@@ -101,6 +131,7 @@ impl Root {
 pub struct Dir {
     fd: OwnedFd,
     path: PathBuf,
+    lock: LockPolicy,
 }
 
 impl Dir {
@@ -127,6 +158,7 @@ impl Dir {
         Ok(Self {
             fd,
             path: rel.to_path_buf(),
+            lock: LockPolicy::default(),
         })
     }
 
@@ -155,6 +187,7 @@ impl Dir {
         Ok(Self {
             fd,
             path: abs.to_path_buf(),
+            lock: LockPolicy::default(),
         })
     }
 
@@ -248,6 +281,7 @@ impl Dir {
         Ok(Self {
             fd: current,
             path: abs.to_path_buf(),
+            lock: LockPolicy::default(),
         })
     }
 
@@ -263,6 +297,27 @@ impl Dir {
         &self.path
     }
 
+    /// Use `policy` for the directory lock of every commit and removal through this handle.
+    ///
+    /// ```
+    /// use ouro_config::fs::{Dir, LockPolicy, RealFs};
+    /// let policy = LockPolicy { attempts: 3, backoff: std::time::Duration::from_millis(5) };
+    /// let dir = Dir::open_user(&RealFs, &std::env::temp_dir())?.with_lock_policy(policy);
+    /// assert_eq!(dir.lock_policy(), policy);
+    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// ```
+    #[must_use]
+    pub fn with_lock_policy(mut self, policy: LockPolicy) -> Self {
+        self.lock = policy;
+        self
+    }
+
+    /// The lock policy of this handle ([`LockPolicy::default`] unless set).
+    #[must_use]
+    pub fn lock_policy(&self) -> LockPolicy {
+        self.lock
+    }
+
     /// Duplicate the descriptor (shares the open file description, and so its `flock`).
     pub(crate) fn try_clone(&self) -> Result<Self, FsError> {
         let fd = self
@@ -272,6 +327,7 @@ impl Dir {
         Ok(Self {
             fd,
             path: self.path.clone(),
+            lock: self.lock,
         })
     }
 }

@@ -165,6 +165,16 @@ pub enum FsError {
         /// Observed SHA-256 digest.
         actual_digest: [u8; 32],
     },
+    /// The staged file's mode after `fchown` and `fchmod` is not the requested one (the kernel
+    /// cleared a setuid or setgid bit, for example); nothing was committed.
+    ModeMismatch {
+        /// Temp path.
+        path: PathBuf,
+        /// Requested mode bits.
+        expected: u32,
+        /// Mode bits found by `fstat`.
+        actual: u32,
+    },
     /// Permission denied (`EPERM`/`EACCES`), e.g. `fchown` without `CAP_CHOWN`.
     Permission {
         /// Target path.
@@ -209,6 +219,7 @@ impl FsError {
             | Self::NotFound { path, .. }
             | Self::Conflict { path, .. }
             | Self::ReadBackMismatch { path, .. }
+            | Self::ModeMismatch { path, .. }
             | Self::Permission { path, .. }
             | Self::Lock { path, .. }
             | Self::Io { path, .. } => Some(path.as_path()),
@@ -228,6 +239,7 @@ impl FsError {
             | Self::Lock { op, .. }
             | Self::Io { op, .. } => Some(*op),
             Self::ReadBackMismatch { .. } => Some(FsOp::ReadBack),
+            Self::ModeMismatch { .. } => Some(FsOp::Chmod),
             Self::InvalidTxId { .. } => None,
         }
     }
@@ -251,6 +263,15 @@ impl fmt::Display for FsError {
             Self::ReadBackMismatch { path, .. } => {
                 write!(f, "read-back digest mismatch on {}", path.display())
             }
+            Self::ModeMismatch {
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "fchmod: {} has mode {actual:o}, expected {expected:o}",
+                path.display()
+            ),
             Self::Permission { path, op, source } => {
                 write!(f, "{op}: permission denied on {}: {source}", path.display())
             }

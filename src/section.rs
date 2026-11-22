@@ -12,6 +12,23 @@ use crate::key::KeyMeta;
 
 /// A typed configuration namespace. Implemented only by [`crate::section!`] (R6): the store is
 /// generic over sections, and the macro is the single place a key, its default and its doc live.
+///
+/// The trait is sealed: a hand-written implementation does not compile.
+///
+/// ```compile_fail,E0277
+/// use ouro_config::__private::serde;
+/// #[derive(Default, serde::Serialize, serde::Deserialize)]
+/// #[serde(crate = "ouro_config::__private::serde")]
+/// struct Manual {}
+/// impl ouro_config::Section for Manual {
+///     const NAMESPACE: &'static str = "manual";
+///     const VERSION: u32 = 1;
+///     fn keys() -> &'static [ouro_config::KeyMeta] {
+///         &[]
+///     }
+///     fn validate(&self, _errors: &mut Vec<ouro_config::FieldError>) {}
+/// }
+/// ```
 pub trait Section: Serialize + DeserializeOwned + Default + Send + Sync + 'static {
     /// Namespace (`render`, `modules.wifi`).
     const NAMESPACE: &'static str;

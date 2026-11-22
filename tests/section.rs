@@ -249,6 +249,26 @@ fn app_names_are_validated() {
 }
 
 #[test]
+fn reserved_app_names_are_refused() {
+    // `/etc/ouro/system.toml` is the shared file and `/etc/ouro/hosts/` the host layer: an
+    // app named `system` would read one file as both halves of the pair (review m7).
+    for reserved in ["system", "hosts"] {
+        assert!(!AppName::is_valid(reserved), "{reserved}");
+        assert!(
+            matches!(
+                AppName::new(reserved),
+                Err(ConfigError::InvalidAppName { .. })
+            ),
+            "{reserved}"
+        );
+    }
+    for near in ["systems", "system_ui", "host", "hosts2"] {
+        let leaked: &'static str = Box::leak(near.to_owned().into_boxed_str());
+        assert!(AppName::new(leaked).is_ok(), "{near}");
+    }
+}
+
+#[test]
 fn app_name_macro_builds_a_constant() {
     const APP: AppName = ouro_config::app_name!("privileged");
     assert_eq!(APP.as_str(), "privileged");
