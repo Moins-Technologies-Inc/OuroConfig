@@ -268,3 +268,32 @@ fn a_bad_lock_file_held_past_the_policy_is_refused_after_bounded_retries() {
     assert_eq!((ino(&lock), mode_of(&lock)), (before, 0o644));
     assert!(!t.path().join("a.toml").exists());
 }
+
+/// R3-6 (mutants M06c, M09e): a busy bad lock file whose name did not move is retried after
+/// the policy's backoff, never in a busy loop.
+#[test]
+fn a_busy_bad_lock_file_is_retried_after_the_backoff() {
+    let t = tmp();
+    let dir = Dir::open_user(&RealFs, t.path())
+        .unwrap()
+        .with_lock_policy(LockPolicy::new(3, Duration::from_millis(25)).unwrap());
+    let staged = stage(
+        &RealFs,
+        &dir,
+        c"a.toml",
+        b"a = 1\n",
+        &WriteOpts::default(),
+        StageTag::Random,
+    )
+    .unwrap();
+    let lock = put_lock(t.path(), 0o644, b"");
+    let _other = hold(&lock);
+    let started = std::time::Instant::now();
+    let (path, _, _) = unsafe_parts(staged.commit(&RealFs, &Expect::Any));
+    assert_eq!(path, lock);
+    assert!(
+        started.elapsed() >= Duration::from_millis(50),
+        "two backoffs of 25 ms expected, took {:?}",
+        started.elapsed()
+    );
+}

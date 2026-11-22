@@ -302,3 +302,35 @@ fn another_uids_lock_file_is_never_repaired() {
     assert_eq!(mode_of(&lock), 0o644);
     assert!(!t.path().join("a.toml").exists());
 }
+
+/// Review R3-3 (mutant M03): the directory is checked before the lock file is opened too,
+/// so a directory that turned bad before its first lock never gets a `.ouro.lock`. A `Tx`
+/// stage takes no lock, so here the commit's lock is the first one.
+#[test]
+fn a_directory_that_turns_bad_before_its_first_lock_gets_no_lock_file() {
+    let t = tmp();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let staged = stage(
+        &RealFs,
+        &dir,
+        c"a.toml",
+        b"a = 1\n",
+        &WriteOpts::default(),
+        ouro_config::fs::StageTag::Tx(ouro_config::fs::TxId::new("tx4").unwrap()),
+    )
+    .unwrap();
+    assert!(!t.path().join(USER_LOCK_FILE).exists());
+    chmod(t.path(), 0o770);
+    let (path, op, rule) = unsafe_parts(staged.commit(&RealFs, &Expect::Any));
+    chmod(t.path(), 0o700);
+    assert_eq!(
+        (path.as_path(), op, rule),
+        (
+            t.path(),
+            FsOp::Lock,
+            FsUnsafeRule::OpenToOthers { mode: 0o770 }
+        )
+    );
+    assert!(!t.path().join(USER_LOCK_FILE).exists(), "lock file created");
+    assert!(!t.path().join("a.toml").exists());
+}
