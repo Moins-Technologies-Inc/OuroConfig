@@ -20,17 +20,17 @@ ouro_config::section! {
         max_fps: u16 = 0, range = 0 | 30..=480, reload = hot;
     }
 }
-let base = std::env::temp_dir().join(format!("ouro-lib-doc-{}", std::process::id()));
-std::fs::create_dir_all(base.join("config/ouro")).ok();
-std::fs::write(base.join("config/ouro/config.toml"), "[demo]\nmax_fps = 60\n").ok();
+let tmp = tempfile::tempdir()?; // a private directory of the caller
+let base = tmp.path();
+std::fs::create_dir_all(base.join("config/ouro"))?;
+std::fs::write(base.join("config/ouro/config.toml"), "[demo]\nmax_fps = 60\n")?;
 let registry = Registry::builder().with::<Demo>().build()?;
-let opts = OpenOptions::user(ouro_config::app_name!("doc"), ConfigDirs::under(&base));
+let opts = OpenOptions::user(ouro_config::app_name!("doc"), ConfigDirs::under(base));
 let (store, _warnings) = Store::open(&opts, &registry)?;
 assert_eq!(*store.get::<Demo>()?.max_fps(), 60);
 let why = store.explain(&ouro_config::KeyPath::parse("demo.max_fps")?)?;
 assert_eq!(why.winner.map(|w| (w.layer, w.line)), Some((ouro_config::Layer::User, Some(2))));
-# std::fs::remove_dir_all(&base).ok();
-# Ok::<(), ouro_config::ConfigError>(())
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 "#
 )]

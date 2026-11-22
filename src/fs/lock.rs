@@ -4,8 +4,11 @@
 //! The lock is never the target directory itself: opening a directory read-only is enough to
 //! `flock` it, so any local user could stall or split a privileged transaction. Instead:
 //!
-//! - User trust ([`super::Dir::open_user`], [`super::Dir::create_user`]): the directory's own
-//!   lock file `.ouro.lock`, created `0600` by the user in a directory the user owns.
+//! - User trust ([`super::Dir::open_user`], [`super::Dir::create_user`]; never for root,
+//!   review B2-m1): the directory's own lock file `.ouro.lock`, created `0600` by the user in
+//!   a directory the user owns and nobody else can write. It stays there for good; a
+//!   `.ouro.lock` of the user that others can open or that has a second link is replaced by
+//!   a fresh one when nobody holds it (review R2-1).
 //! - Trusted writes ([`super::Dir::open_trusted`]): `<dev>-<ino>.lock` (the target directory's
 //!   device and inode in hex) in a [`LockDir`] that only the trusted owner can write, created
 //!   `0600`. Nobody else can open it, so nobody else can lock it.
@@ -15,6 +18,12 @@
 //! processes can still hold the lock; each holder only delays a commit up to the
 //! [`LockPolicy`] bound, then the commit fails with [`FsError::Lock`] and nothing is written.
 //! `flock` is advisory: writers that do not use this module are not excluded.
+//!
+//! One directory, one handle kind, one lock directory (review B2-m3): two writers of one
+//! directory exclude each other only when they lock the same file. In a shipped build a
+//! directory is written either through [`super::Dir::open_user`] (a directory of the
+//! effective uid, never root) or through [`super::Dir::open_trusted`] with
+//! [`LockDir::system`] (root-owned directories), never both; see [`LockDir`].
 
 use std::ffi::{CStr, CString};
 use std::io;
@@ -25,7 +34,7 @@ use std::time::Duration;
 
 use rustix::fs::{FileType, FlockOperation, Mode, OFlags};
 
-use super::dir::{BENEATH, Dir, DirKind, Root, WalkCreate, join, walk_trusted};
+use super::dir::{BENEATH, Dir, DirKind, Root, WalkCreate, check_user_dir, join, walk_trusted};
 use super::error::{FsError, FsOp, FsUnsafeRule, map_io};
 use super::ops::{FsOps, Stat};
 
@@ -117,9 +126,22 @@ impl Default for LockPolicy {
 /// The directory holding the lock files of trusted (privileged) writes, owned by the trusted
 /// owner and writable by nobody else (review B-M1).
 ///
-/// [`LockDir::open`] walks `rel` one component at a time like [`super::Dir::open_trusted`]
-/// and creates missing components (`0755`, the last `0700`), so a lock file inside can only
-/// be created and opened by the trusted owner (or root). Cloning shares the descriptor.
+/// [`LockDir::system`] walks [`SYSTEM_LOCK_DIR`] one component at a time like
+/// [`super::Dir::open_trusted`] and creates missing components (`0755`, the last `0700`), so
+/// a lock file inside can only be created and opened by the trusted owner (or root). An
+/// existing last component must be private too: any group or other bit is
+/// [`FsUnsafeRule::OpenToOthers`] (review n1). Cloning shares the descriptor.
+///
+/// One directory, one lock (review B2-m3): writers exclude each other only when they lock the
+/// same file, so every privileged writer of the family opens its trusted directories with
+/// [`LockDir::system`] and never a second lock directory. A shipped build has no other
+/// constructor (`LockDir::open`, which takes any path and owner, exists only with the
+/// test-only `fixture-root` feature), and its trusted owner is always root, whose
+/// directories a [`super::Dir::open_user`] handle can never write (it is refused for root and
+/// writes only directories of the effective uid). What the code cannot see: a privileged
+/// unit must not get a private view of `/run` (systemd `TemporaryFileSystem=/run`, a private
+/// mount namespace with its own `/run`), or its `/run/ouro/fs-locks` is a different
+/// directory and its commits stop excluding the others'.
 ///
 /// ```no_run
 /// use ouro_config::fs::{LockDir, RealFs, Root};
@@ -143,13 +165,43 @@ struct LockDirInner {
 impl LockDir {
     /// Open (creating it if needed) the lock directory `rel` beneath `root` for the trusted
     /// `owner`. Fails with [`FsError::Unsafe`] ([`FsUnsafeRule::UntrustedOwner`],
-    /// [`FsUnsafeRule::OpenToOthers`]) naming the first component that others could write.
+    /// [`FsUnsafeRule::OpenToOthers`]) naming the first component that others could write, or
+    /// the last one when others could list or enter it.
+    ///
+    /// Only with feature `fixture-root` (tests): shipped builds use [`LockDir::system`]
+    /// (review B2-m3).
+    #[cfg(feature = "fixture-root")]
     pub fn open<F: FsOps>(fs: &F, root: &Root, rel: &Path, owner: u32) -> Result<Self, FsError> {
+        Self::open_at(fs, root, rel, owner)
+    }
+
+    /// The production lock directory [`SYSTEM_LOCK_DIR`] beneath `root`, for trusted uid 0.
+    ///
+    /// Opens (creating them if needed) `run/ouro` (`0755`) and `run/ouro/fs-locks` (`0700`)
+    /// with the rules of `LockDir::open`.
+    pub fn system<F: FsOps>(fs: &F, root: &Root) -> Result<Self, FsError> {
+        Self::open_at(fs, root, Path::new(SYSTEM_LOCK_DIR), 0)
+    }
+
+    fn open_at<F: FsOps>(fs: &F, root: &Root, rel: &Path, owner: u32) -> Result<Self, FsError> {
         let create = WalkCreate {
             parents: 0o755,
             leaf: 0o700,
         };
         let fd = walk_trusted(fs, root, rel, owner, Some(create))?;
+        let mode = fs
+            .fstat(fd.as_fd())
+            .map_err(|e| map_io(rel.to_path_buf(), FsOp::OpenDir, e))?
+            .st_mode
+            & 0o7777;
+        if mode & 0o077 != 0 {
+            tracing::error!(path = %rel.display(), mode, "fs.lock_dir_not_private");
+            return Err(FsError::Unsafe {
+                path: rel.to_path_buf(),
+                op: FsOp::OpenDir,
+                rule: FsUnsafeRule::OpenToOthers { mode },
+            });
+        }
         tracing::debug!(path = %rel.display(), owner, "fs.lock_dir_opened");
         Ok(Self {
             inner: Arc::new(LockDirInner {
@@ -158,11 +210,6 @@ impl LockDir {
                 owner,
             }),
         })
-    }
-
-    /// The production lock directory [`SYSTEM_LOCK_DIR`] beneath `root`, for trusted uid 0.
-    pub fn system<F: FsOps>(fs: &F, root: &Root) -> Result<Self, FsError> {
-        Self::open(fs, root, Path::new(SYSTEM_LOCK_DIR), 0)
     }
 
     /// The trusted owner (0 in production).
@@ -207,13 +254,26 @@ impl<'a, F: FsOps> DirLock<'a, F> {
     }
 
     fn acquire_with(fs: &'a F, dir: &'a Dir, attempts: u32) -> Result<Self, FsError> {
-        let fd = open_lock_file(fs, dir)?;
+        let (mut fd, mut stat) = open_lock_file(fs, dir)?;
         let backoff = dir.lock_policy().backoff();
         let attempts = attempts.max(1);
         let mut attempt = 1;
         loop {
             match fs.flock(fd.as_fd(), FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => return Ok(Self { fs, dir, fd }),
+                Ok(()) if still_named(fs, dir, &stat)? => return Ok(Self { fs, dir, fd }),
+                Ok(()) if attempt < attempts => {
+                    // A repair replaced the lock file after it was opened: lock the new one.
+                    tracing::debug!(path = %dir.path().display(), attempt, "fs.lock_file_replaced");
+                    (fd, stat) = open_lock_file(fs, dir)?;
+                    attempt += 1;
+                }
+                Ok(()) => {
+                    return Err(FsError::Lock {
+                        path: join(dir, USER_LOCK_NAME),
+                        op: FsOp::Lock,
+                        source: io::Error::from(io::ErrorKind::WouldBlock),
+                    });
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempt < attempts => {
                     tracing::debug!(path = %dir.path().display(), attempt, "fs.lock_busy");
                     std::thread::sleep(backoff);
@@ -240,55 +300,112 @@ impl<F: FsOps> Drop for DirLock<'_, F> {
     }
 }
 
-/// Open (creating it if needed) and check the lock file of `dir`.
-fn open_lock_file<F: FsOps>(fs: &F, dir: &Dir) -> Result<OwnedFd, FsError> {
+/// Whether the lock file of a User-trust `dir` is still the inode `held` (a repair may have
+/// replaced it, see [`repair_user_lock`]). Trusted lock files are never replaced.
+fn still_named<F: FsOps>(fs: &F, dir: &Dir, held: &Stat) -> Result<bool, FsError> {
+    if !matches!(dir.kind(), DirKind::User) {
+        return Ok(true);
+    }
+    let path = join(dir, USER_LOCK_NAME);
+    let named = fs
+        .fstatat_nofollow(dir.as_fd(), USER_LOCK_NAME)
+        .map_err(|e| map_io(path, FsOp::Lock, e))?;
+    Ok(named.is_some_and(|s| (s.st_dev, s.st_ino) == (held.st_dev, held.st_ino)))
+}
+
+/// Open (creating it if needed) and check the lock file of `dir`; returns it with its `fstat`.
+fn open_lock_file<F: FsOps>(fs: &F, dir: &Dir) -> Result<(OwnedFd, Stat), FsError> {
     let refuse = |path: &Path, rule| FsError::Unsafe {
         path: path.to_path_buf(),
         op: FsOp::Lock,
         rule,
     };
-    let dir_stat = || {
-        fs.fstat(dir.as_fd())
-            .map_err(|e| map_io(dir.path().to_path_buf(), FsOp::Lock, e))
-    };
     match dir.kind() {
         DirKind::Unchecked => Err(refuse(dir.path(), FsUnsafeRule::UncheckedDir)),
         DirKind::User => {
-            let euid = rustix::process::geteuid().as_raw();
-            let stat = dir_stat()?;
-            if stat.st_uid != euid {
-                return Err(refuse(
-                    dir.path(),
-                    FsUnsafeRule::UntrustedOwner { uid: stat.st_uid },
-                ));
-            }
+            check_user_dir(fs, dir, FsOp::Lock)?;
+            let euid = fs.geteuid();
             let path = join(dir, USER_LOCK_NAME);
-            let fd = open_checked(fs, dir.as_fd(), USER_LOCK_NAME, &path, |uid| uid == euid)?;
-            Ok(fd)
+            let mut repaired = false;
+            loop {
+                let (fd, stat) = open_lock(fs, dir.as_fd(), USER_LOCK_NAME, &path)?;
+                match check_lock_file(&stat, &path, |uid| uid == euid) {
+                    Ok(()) => return Ok((fd, stat)),
+                    Err(error) if !repaired && repairable(&stat, euid) => {
+                        repair_user_lock(fs, dir, &fd, &stat, &path, error)?;
+                        repaired = true;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
         DirKind::Trusted(locks) => {
-            let stat = dir_stat()?;
+            let stat = fs
+                .fstat(dir.as_fd())
+                .map_err(|e| map_io(dir.path().to_path_buf(), FsOp::Lock, e))?;
             let name = format!("{:016x}-{:016x}.lock", stat.st_dev, stat.st_ino);
             let path = locks.path().join(&name);
             let c_name =
                 CString::new(name).map_err(|_| refuse(&path, FsUnsafeRule::InvalidName))?;
             let owner = locks.owner();
-            open_checked(fs, locks.as_fd(), &c_name, &path, |uid| {
-                uid == 0 || uid == owner
-            })
+            let (fd, stat) = open_lock(fs, locks.as_fd(), &c_name, &path)?;
+            check_lock_file(&stat, &path, |uid| uid == 0 || uid == owner)?;
+            Ok((fd, stat))
         }
     }
 }
 
-/// Open the lock file `name` in `parent` and check it: a regular file, owned as `owner_ok`
-/// says, one link, no group or other permission bits.
-fn open_checked<F: FsOps>(
+/// A User lock file that fails [`check_lock_file`] only for its mode or link count: a regular
+/// file of the effective uid (review R2-1).
+fn repairable(stat: &Stat, euid: u32) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_uid == euid
+}
+
+/// Replace a [`repairable`] `.ouro.lock` (open to others, or hard-linked) by unlinking it, so
+/// the next open creates a fresh private one (review R2-1).
+///
+/// Safe against other Ouro writers: none ever locks a refused file, and the unlink happens
+/// only while this call holds `LOCK_EX` on the refused inode and after checking that the name
+/// still points at it, so two repairs cannot both unlink, and a writer that opened the old
+/// inode notices the replacement under its lock ([`still_named`]) and retries. A refused file
+/// that someone holds is left alone and `refused` is returned: it names the file.
+fn repair_user_lock<F: FsOps>(
+    fs: &F,
+    dir: &Dir,
+    fd: &OwnedFd,
+    stat: &Stat,
+    path: &Path,
+    refused: FsError,
+) -> Result<(), FsError> {
+    match fs.flock(fd.as_fd(), FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            tracing::warn!(
+                path = %path.display(),
+                remedy = "remove the lock file once nothing holds it",
+                "fs.lock_file_repair_busy"
+            );
+            return Err(refused);
+        }
+        Err(error) => return Err(map_io(path.to_path_buf(), FsOp::Lock, error)),
+    }
+    if still_named(fs, dir, stat)? {
+        fs.unlinkat(dir.as_fd(), USER_LOCK_NAME)
+            .map_err(|e| map_io(path.to_path_buf(), FsOp::Lock, e))?;
+        tracing::warn!(path = %path.display(), error = %refused, "fs.lock_file_repaired");
+    }
+    // Closing `fd` (by the caller) releases the refused inode.
+    Ok(())
+}
+
+/// Open the lock file `name` in `parent` (created `0600` if missing) and `fstat` it. A
+/// directory there is [`FsUnsafeRule::NotRegularFile`] (review n2).
+fn open_lock<F: FsOps>(
     fs: &F,
     parent: BorrowedFd<'_>,
     name: &CStr,
     path: &Path,
-    owner_ok: impl Fn(u32) -> bool,
-) -> Result<OwnedFd, FsError> {
+) -> Result<(OwnedFd, Stat), FsError> {
     let fd = fs
         .openat2(
             parent,
@@ -297,15 +414,26 @@ fn open_checked<F: FsOps>(
             Mode::from_bits_truncate(LOCK_FILE_MODE),
             BENEATH,
         )
-        .map_err(|e| map_io(path.to_path_buf(), FsOp::Lock, e))?;
+        .map_err(|e| {
+            if e.raw_os_error() == Some(rustix::io::Errno::ISDIR.raw_os_error()) {
+                tracing::error!(path = %path.display(), "fs.lock_file_refused");
+                FsError::Unsafe {
+                    path: path.to_path_buf(),
+                    op: FsOp::Lock,
+                    rule: FsUnsafeRule::NotRegularFile,
+                }
+            } else {
+                map_io(path.to_path_buf(), FsOp::Lock, e)
+            }
+        })?;
     let stat = fs
         .fstat(fd.as_fd())
         .map_err(|e| map_io(path.to_path_buf(), FsOp::Lock, e))?;
-    check_lock_file(&stat, path, owner_ok)?;
-    Ok(fd)
+    Ok((fd, stat))
 }
 
-/// The lock-file rules of [`open_checked`].
+/// The lock-file rules: a regular file, owned as `owner_ok` says, one link, no group or other
+/// permission bits.
 fn check_lock_file(
     stat: &Stat,
     path: &Path,

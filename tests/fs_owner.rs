@@ -256,12 +256,20 @@ fn preserve_gives_a_target_that_vanished_before_the_commit_to_the_writer() {
     )
     .unwrap();
     let temp = t.path().join(staged.temp_name().to_str().unwrap());
-    assert_eq!(std::fs::metadata(&temp).unwrap().gid(), other, "staged with the old group");
+    assert_eq!(
+        std::fs::metadata(&temp).unwrap().gid(),
+        other,
+        "staged with the old group"
+    );
     std::fs::remove_file(&path).unwrap();
     staged.commit(&RealFs, &Expect::Absent).unwrap();
     let meta = std::fs::metadata(&path).unwrap();
     assert_eq!(meta.uid(), my_uid(t.path()));
-    assert_eq!(meta.gid(), primary, "the group a new file gets in this directory");
+    assert_eq!(
+        meta.gid(),
+        primary,
+        "the group a new file gets in this directory"
+    );
     assert_eq!(mode_of(&path), 0o600);
     assert_eq!(std::fs::read(&path).unwrap(), b"new");
 }

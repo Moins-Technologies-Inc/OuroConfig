@@ -105,7 +105,8 @@ fn refuse_non_regular(stat: &Stat, path: &Path, op: FsOp) -> Result<(), FsError>
 ///
 /// ```no_run
 /// use ouro_config::fs::{Dir, RealFs, TxId, staged_files};
-/// let dir = Dir::open_user(&RealFs, std::path::Path::new("/tmp"))?;
+/// # fn config_dir() -> std::path::PathBuf { std::path::PathBuf::from("/") }
+/// let dir = Dir::open_user(&RealFs, &config_dir())?; // a private directory of the caller
 /// for (target, stage) in staged_files(&RealFs, &dir, &TxId::new("tx1")?)? {
 ///     println!("{target:?} <- {stage:?}");
 /// }
@@ -147,7 +148,8 @@ pub fn staged_files<F: FsOps>(
 ///
 /// ```no_run
 /// use ouro_config::fs::{Dir, OwnerSpec, RealFs, TxId, discard_staged};
-/// let dir = Dir::open_user(&RealFs, std::path::Path::new("/tmp"))?;
+/// # fn config_dir() -> std::path::PathBuf { std::path::PathBuf::from("/") }
+/// let dir = Dir::open_user(&RealFs, &config_dir())?; // a private directory of the caller
 /// discard_staged(&RealFs, &dir, &TxId::new("tx1")?, c"a.toml", OwnerSpec::Preserve)?;
 /// # Ok::<(), ouro_config::fs::FsError>(())
 /// ```
@@ -159,7 +161,7 @@ pub fn discard_staged<F: FsOps>(
     expected_owner: OwnerSpec,
 ) -> Result<(), FsError> {
     check_name(dir, name, FsOp::Unlink)?;
-    dir.check_writable(FsOp::Unlink)?;
+    dir.check_writable(fs, FsOp::Unlink)?;
     let stage = tx_stage_name(name, tx);
     let path = join(dir, &stage);
     let refuse = |rule| FsError::Unsafe {
@@ -181,7 +183,7 @@ pub fn discard_staged<F: FsOps>(
     }
     let owner_ok = match expected_owner {
         OwnerSpec::Exact { uid, gid } => stat.st_uid == uid && stat.st_gid == gid,
-        OwnerSpec::Preserve => stat.st_uid == rustix::process::geteuid().as_raw(),
+        OwnerSpec::Preserve => stat.st_uid == fs.geteuid(),
     };
     if !owner_ok {
         return Err(refuse(FsUnsafeRule::OwnerMismatch));
@@ -201,13 +203,14 @@ pub fn discard_staged<F: FsOps>(
 ///
 /// ```no_run
 /// use ouro_config::fs::{Dir, Expect, RealFs, remove};
-/// let dir = Dir::open_user(&RealFs, std::path::Path::new("/tmp"))?;
+/// # fn config_dir() -> std::path::PathBuf { std::path::PathBuf::from("/") }
+/// let dir = Dir::open_user(&RealFs, &config_dir())?; // a private directory of the caller
 /// remove(&RealFs, &dir, c"old.toml", &Expect::Any)?;
 /// # Ok::<(), ouro_config::fs::FsError>(())
 /// ```
 pub fn remove<F: FsOps>(fs: &F, dir: &Dir, name: &CStr, expect: &Expect) -> Result<(), FsError> {
     check_name(dir, name, FsOp::Unlink)?;
-    dir.check_writable(FsOp::Unlink)?;
+    dir.check_writable(fs, FsOp::Unlink)?;
     let path = join(dir, name);
     let _lock = DirLock::acquire(fs, dir)?;
     if check_expect(fs, dir, name, expect, FsOp::Unlink)?.is_none() {
@@ -230,7 +233,8 @@ pub fn remove<F: FsOps>(fs: &F, dir: &Dir, name: &CStr, expect: &Expect) -> Resu
 ///
 /// ```no_run
 /// use ouro_config::fs::{Dir, RealFs, read_back};
-/// let dir = Dir::open_user(&RealFs, std::path::Path::new("/tmp"))?;
+/// # fn config_dir() -> std::path::PathBuf { std::path::PathBuf::from("/") }
+/// let dir = Dir::open_user(&RealFs, &config_dir())?; // a private directory of the caller
 /// read_back(&RealFs, &dir, c"a.toml", &[0; 32])?;
 /// # Ok::<(), ouro_config::fs::FsError>(())
 /// ```
@@ -276,9 +280,10 @@ pub(crate) fn read_back_stat<F: FsOps>(
 ///
 /// ```
 /// use ouro_config::fs::{Dir, RealFs, fsync_dir};
-/// let dir = Dir::open_user(&RealFs, &std::env::temp_dir())?;
+/// let config = tempfile::tempdir()?; // a private directory of the caller
+/// let dir = Dir::open_user(&RealFs, config.path())?;
 /// fsync_dir(&RealFs, &dir)?;
-/// # Ok::<(), ouro_config::fs::FsError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn fsync_dir<F: FsOps>(fs: &F, dir: &Dir) -> Result<(), FsError> {
     fs.fsync(dir.as_fd())

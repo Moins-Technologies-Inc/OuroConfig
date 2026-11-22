@@ -101,9 +101,10 @@ impl Root {
 ///
 /// ```
 /// use ouro_config::fs::{Dir, DirTrust, RealFs};
-/// let dir = Dir::open_user(&RealFs, &std::env::temp_dir())?;
+/// let config = tempfile::tempdir()?; // a private directory of the caller
+/// let dir = Dir::open_user(&RealFs, config.path())?;
 /// assert_eq!(dir.trust(), DirTrust::User);
-/// # Ok::<(), ouro_config::fs::FsError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirTrust {
@@ -188,19 +189,19 @@ impl Dir {
     ///
     /// ```
     /// use ouro_config::fs::{Dir, DirTrust, LockDir, RealFs, Root};
-    /// let base = std::env::temp_dir().join(format!("ouro-trusted-doc-{}", std::process::id()));
-    /// std::fs::create_dir_all(base.join("etc/ouro")).ok();
+    /// let tmp = tempfile::tempdir()?; // a fixture root of the caller
+    /// let base = tmp.path();
+    /// std::fs::create_dir_all(base.join("etc/ouro"))?;
     /// # use std::os::unix::fs::PermissionsExt;
     /// # for d in ["", "etc", "etc/ouro"] {
     /// #     std::fs::set_permissions(base.join(d), std::fs::Permissions::from_mode(0o755)).ok();
     /// # }
-    /// let root = Root::fixture(&RealFs, &base)?;
+    /// let root = Root::fixture(&RealFs, base)?;
     /// let owner = rustix::process::geteuid().as_raw();
     /// let locks = LockDir::open(&RealFs, &root, std::path::Path::new("run/ouro/fs-locks"), owner)?;
     /// let dir = Dir::open_trusted(&RealFs, &root, std::path::Path::new("etc/ouro"), &locks)?;
     /// assert_eq!(dir.trust(), DirTrust::Trusted { owner });
-    /// # std::fs::remove_dir_all(&base).ok();
-    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn open_trusted<F: FsOps>(
         fs: &F,
@@ -223,13 +224,37 @@ impl Dir {
     /// `RESOLVE_NO_MAGICLINKS` only: a symlinked parent such as `~/.config` is followed; write
     /// targets inside are still checked with `fstatat(AT_SYMLINK_NOFOLLOW)` at commit.
     ///
+    /// Refused for the effective uid 0 ([`FsUnsafeRule::RootUserDir`], review B2-m1): the
+    /// chain of a user directory is not checked, so root writes go through
+    /// [`Dir::open_trusted`].
+    ///
+    /// # Writes
+    ///
+    /// Every write through the handle ([`stage`](super::stage), [`super::remove`],
+    /// [`super::discard_staged`]) first checks the directory itself, again under the lock:
+    ///
+    /// - it must belong to the effective uid ([`FsUnsafeRule::UntrustedOwner`]) and must not
+    ///   be writable by its group or others, sticky or not ([`FsUnsafeRule::OpenToOthers`]):
+    ///   `/tmp` and other shared directories are refused, so use a directory the caller
+    ///   created (`0700` with [`Dir::create_user`]);
+    /// - the first write creates the lock file `.ouro.lock` (`0600`) in it and leaves it there
+    ///   for good; it is never a write target ([`FsUnsafeRule::InvalidName`]). A `.ouro.lock`
+    ///   of the effective uid that others can open or that has a second hard link (a restored
+    ///   backup, `cp -al`) is replaced by a fresh private one, under its own lock and only if
+    ///   nobody holds it; otherwise, and for a symlink, a directory or another uid's file, the
+    ///   write fails with [`FsError::Unsafe`] naming the lock file, and removing that file
+    ///   lets the next write recreate it.
+    ///
     /// ```
-    /// use ouro_config::fs::{Dir, RealFs};
-    /// let dir = Dir::open_user(&RealFs, &std::env::temp_dir())?;
-    /// assert!(dir.path().is_absolute());
-    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// use ouro_config::fs::{Dir, Expect, RealFs, WriteOpts, atomic_replace};
+    /// let config = tempfile::tempdir()?; // a private directory of the caller
+    /// let dir = Dir::open_user(&RealFs, config.path())?;
+    /// atomic_replace(&RealFs, &dir, c"a.toml", b"a = 1\n", &WriteOpts::default(), &Expect::Absent)?;
+    /// assert!(config.path().join(".ouro.lock").is_file());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn open_user<F: FsOps>(fs: &F, abs: &Path) -> Result<Self, FsError> {
+        refuse_root(fs, abs, FsOp::OpenDir)?;
         let c_abs = absolute_cstring(abs, FsOp::OpenDir)?;
         let fd = fs
             .openat2(
@@ -256,15 +281,22 @@ impl Dir {
     /// a symlink is refused, and components created here are re-opened without following
     /// symlinks, so a racing symlink is refused too. [`ModeSpec::Preserve`] means `0700`.
     ///
+    /// Refused for the effective uid 0 before anything is created
+    /// ([`FsUnsafeRule::RootUserDir`]). Writes through the handle follow the rules of
+    /// [`Dir::open_user`] (see "Writes" there): the directory must belong to the effective
+    /// uid and not be writable by others, and the first write leaves a permanent `0600`
+    /// `.ouro.lock` in it. A mode with group or other write bits therefore gives a handle
+    /// that refuses every write.
+    ///
     /// ```
     /// use ouro_config::fs::{Dir, ModeSpec, RealFs};
-    /// let base = std::env::temp_dir().join(format!("ouro-doc-{}", std::process::id()));
-    /// let dir = Dir::create_user(&RealFs, &base.join("a/b"), ModeSpec::Exact(0o700))?;
+    /// let base = tempfile::tempdir()?; // a private directory of the caller
+    /// let dir = Dir::create_user(&RealFs, &base.path().join("a/b"), ModeSpec::Exact(0o700))?;
     /// assert!(dir.path().ends_with("a/b"));
-    /// # std::fs::remove_dir_all(&base).ok();
-    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn create_user<F: FsOps>(fs: &F, abs: &Path, mode: ModeSpec) -> Result<Self, FsError> {
+        refuse_root(fs, abs, FsOp::CreateDir)?;
         absolute_cstring(abs, FsOp::CreateDir)?;
         let bits = match mode {
             ModeSpec::Exact(bits) => bits & 0o7777,
@@ -359,10 +391,11 @@ impl Dir {
     ///
     /// ```
     /// use ouro_config::fs::{Dir, LockPolicy, RealFs};
+    /// let config = tempfile::tempdir()?; // a private directory of the caller
     /// let policy = LockPolicy::new(3, std::time::Duration::from_millis(5))?;
-    /// let dir = Dir::open_user(&RealFs, &std::env::temp_dir())?.with_lock_policy(policy);
+    /// let dir = Dir::open_user(&RealFs, config.path())?.with_lock_policy(policy);
     /// assert_eq!(dir.lock_policy(), policy);
-    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
     pub fn with_lock_policy(mut self, policy: LockPolicy) -> Self {
@@ -394,15 +427,18 @@ impl Dir {
         &self.kind
     }
 
-    /// Refuse a write (`op`) through an [`DirTrust::Unchecked`] handle (review B-M3).
-    pub(crate) fn check_writable(&self, op: FsOp) -> Result<(), FsError> {
+    /// Refuse a write (`op`) through an [`DirTrust::Unchecked`] handle (review B-M3), or
+    /// through a [`DirTrust::User`] handle whose directory fails [`check_user_dir`] (review
+    /// B2-m1), before anything is created in it.
+    pub(crate) fn check_writable<F: FsOps>(&self, fs: &F, op: FsOp) -> Result<(), FsError> {
         match self.kind {
             DirKind::Unchecked => Err(FsError::Unsafe {
                 path: self.path.clone(),
                 op,
                 rule: FsUnsafeRule::UncheckedDir,
             }),
-            DirKind::User | DirKind::Trusted(_) => Ok(()),
+            DirKind::User => check_user_dir(fs, self, op),
+            DirKind::Trusted(_) => Ok(()),
         }
     }
 
@@ -420,6 +456,43 @@ impl Dir {
             kind: self.kind.clone(),
         })
     }
+}
+
+/// Refuse a User-trust handle for the effective uid 0 (review B2-m1).
+fn refuse_root<F: FsOps>(fs: &F, abs: &Path, op: FsOp) -> Result<(), FsError> {
+    if fs.geteuid() == 0 {
+        tracing::error!(path = %abs.display(), "fs.user_dir_for_root_refused");
+        return Err(FsError::Unsafe {
+            path: abs.to_path_buf(),
+            op,
+            rule: FsUnsafeRule::RootUserDir,
+        });
+    }
+    Ok(())
+}
+
+/// The directory of a User-trust handle, written into (review B2-m1): not for the effective
+/// uid 0, owned by the effective uid, and not writable by its group or others, sticky or not.
+pub(crate) fn check_user_dir<F: FsOps>(fs: &F, dir: &Dir, op: FsOp) -> Result<(), FsError> {
+    refuse_root(fs, dir.path(), op)?;
+    let stat = fs
+        .fstat(dir.as_fd())
+        .map_err(|e| map_io(dir.path().to_path_buf(), op, e))?;
+    let euid = fs.geteuid();
+    let mode = stat.st_mode & 0o7777;
+    let rule = if stat.st_uid != euid {
+        FsUnsafeRule::UntrustedOwner { uid: stat.st_uid }
+    } else if mode & 0o022 != 0 {
+        FsUnsafeRule::OpenToOthers { mode }
+    } else {
+        return Ok(());
+    };
+    tracing::error!(path = %dir.path().display(), %rule, "fs.user_dir_refused");
+    Err(FsError::Unsafe {
+        path: dir.path().to_path_buf(),
+        op,
+        rule,
+    })
 }
 
 /// Convert a root-relative path into a `CString`, refusing absolute paths, `..`, `.` and NUL.

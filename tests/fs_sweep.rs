@@ -56,10 +56,7 @@ fn write_z(dir: &Dir) {
 
 #[test]
 fn a_readable_stray_that_a_reader_holds_is_still_swept() {
-    for op in [
-        FlockOperation::LockShared,
-        FlockOperation::LockExclusive,
-    ] {
+    for op in [FlockOperation::LockShared, FlockOperation::LockExclusive] {
         let t = tmp();
         old_file(t.path(), STRAY, 0o644);
         let _reader = hold(&t.path().join(STRAY), op);
@@ -88,7 +85,7 @@ fn a_marker_someone_holds_keeps_its_old_temp() {
     let _live = hold(&t.path().join(STRAY_MARKER), FlockOperation::LockShared);
     let dir = Dir::open_user(&RealFs, t.path()).unwrap();
     write_z(&dir);
-    assert_eq!(names(t.path()), [STRAY, STRAY_MARKER, "z.toml"]);
+    assert_eq!(names(t.path()), [STRAY_MARKER, STRAY, "z.toml"]);
 }
 
 #[test]
@@ -106,7 +103,7 @@ fn a_stage_marks_its_temp_with_a_private_marker_until_it_ends() {
     .unwrap();
     let temp = staged.temp_name().to_str().unwrap().to_owned();
     let marker = format!("{}.live", temp.strip_suffix(".tmp").unwrap());
-    assert_eq!(names(t.path()), [temp.clone(), marker.clone()]);
+    assert_eq!(names(t.path()), [marker.clone(), temp.clone()]);
     let path = t.path().join(&marker);
     assert_eq!(mode_of(&path), 0o600);
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);

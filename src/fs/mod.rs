@@ -10,13 +10,13 @@
 //!
 //! ```
 //! use ouro_config::fs::{Dir, Expect, ModeSpec, RealFs, WriteOpts, atomic_replace};
-//! let base = std::env::temp_dir().join(format!("ouro-fs-doc-{}", std::process::id()));
+//! let tmp = tempfile::tempdir()?; // a private directory of the caller
+//! let base = tmp.path().join("ouro");
 //! let dir = Dir::create_user(&RealFs, &base, ModeSpec::Exact(0o700))?;
 //! let done = atomic_replace(&RealFs, &dir, c"a.toml", b"a = 1\n", &WriteOpts::default(), &Expect::Absent)?;
 //! assert!(done.durable);
 //! assert_eq!(std::fs::read(base.join("a.toml")).ok().as_deref(), Some(&b"a = 1\n"[..]));
-//! # std::fs::remove_dir_all(&base).ok();
-//! # Ok::<(), ouro_config::fs::FsError>(())
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 mod dir;

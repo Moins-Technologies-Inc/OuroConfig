@@ -69,7 +69,10 @@ fn user_directory_handles_are_refused_for_root() {
     let target = t.path().join("a/b");
     let (_, op, rule) = unsafe_parts(Dir::create_user(&fs, &target, ModeSpec::Exact(0o700)));
     assert_eq!((op, rule), (FsOp::CreateDir, FsUnsafeRule::RootUserDir));
-    assert!(!t.path().join("a").exists(), "nothing may be created for root");
+    assert!(
+        !t.path().join("a").exists(),
+        "nothing may be created for root"
+    );
 }
 
 #[test]
@@ -131,7 +134,11 @@ fn a_lock_file_that_became_readable_by_others_is_repaired() {
     assert!(meta.is_file());
     assert_eq!(mode_of(&lock) & 0o077, 0, "{:o}", mode_of(&lock));
     assert_eq!(meta.nlink(), 1);
-    assert_ne!(meta.ino(), before, "the readable inode is replaced, not reused");
+    assert_ne!(
+        meta.ino(),
+        before,
+        "the readable inode is replaced, not reused"
+    );
     // Later writes use the repaired lock file as it is.
     write_a(&dir).unwrap();
     assert_eq!(std::fs::metadata(&lock).unwrap().ino(), meta.ino());
@@ -166,7 +173,11 @@ fn a_bad_lock_file_that_someone_holds_is_refused_and_named() {
     let (path, op, rule) = unsafe_parts(write_a(&dir));
     assert_eq!(
         (path, op, rule),
-        (lock.clone(), FsOp::Lock, FsUnsafeRule::OpenToOthers { mode: 0o644 })
+        (
+            lock.clone(),
+            FsOp::Lock,
+            FsUnsafeRule::OpenToOthers { mode: 0o644 }
+        )
     );
     assert!(!t.path().join("a.toml").exists());
     assert_eq!(mode_of(&lock), 0o644, "a held lock file is left alone");

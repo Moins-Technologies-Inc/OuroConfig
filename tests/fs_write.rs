@@ -266,7 +266,9 @@ fn random_temp_is_named_tmp_and_removed_on_drop() {
         temp.starts_with(".a.toml.ouro-") && temp.ends_with(".tmp"),
         "{temp}"
     );
-    assert_eq!(names(t.path()), [temp]);
+    // Review B2-m2: the private live marker sits beside the temp while it is staged.
+    let marker = format!("{}.live", temp.strip_suffix(".tmp").unwrap());
+    assert_eq!(names(t.path()), [marker, temp]);
     drop(staged);
     assert!(names(t.path()).is_empty());
 }

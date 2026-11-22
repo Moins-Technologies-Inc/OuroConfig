@@ -3,7 +3,7 @@
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, OwnedFd};
 
-use rustix::fs::{FileType, FlockOperation, Gid, Mode, OFlags, RenameFlags, Uid};
+use rustix::fs::{FileType, Gid, Mode, OFlags, RenameFlags, Uid};
 use sha2::{Digest, Sha256};
 
 use super::dir::{BENEATH, Dir, check_name, join};
@@ -11,7 +11,9 @@ use super::error::{FsError, FsOp, FsUnsafeRule, map_io};
 use super::lock::DirLock;
 use super::ops::{FsOps, Stat};
 use super::recover::{check_expect, fsync_dir, read_back, read_back_stat};
-use super::temps::{random_temp_name, remove_stale_temps, tx_stage_name, unlink_logged};
+use super::temps::{
+    LiveMarker, random_temp_name, remove_stale_temps, tx_stage_name, unlink_logged,
+};
 
 /// Mode of a new file with [`ModeSpec::Preserve`] (U5).
 const NEW_FILE_MODE: u32 = 0o600;
@@ -184,9 +186,13 @@ impl TxId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageTag {
     /// `.<name>.ouro-<rand>.tmp`, unlinked on [`Staged::abort`], on a failed commit and on
-    /// `Drop`. While its [`Staged`] lives the temp carries a shared `flock`; strays older than
-    /// one hour that nobody holds are removed by the next stage in that directory, under the
-    /// directory's lock (review B-m1). A live temp is never removed, however old.
+    /// `Drop`. While its [`Staged`] lives, a private marker beside it,
+    /// `.<name>.ouro-<rand>.live` (empty, `0600`, created first and removed last), carries a
+    /// shared `flock`. Strays older than one hour whose marker is missing or unlocked are
+    /// removed, marker included, by the next stage in that directory, under the directory's
+    /// lock (review B-m1). A live temp is never removed, however old, and a reader of the
+    /// temp cannot keep a stray alive: nobody but the writer can open the marker (review
+    /// B2-m2).
     Random,
     /// `.<name>.ouro-<tx>.stage`, never removed automatically: the caller's journal owns it.
     /// The directory is `fsync`ed before [`stage`] returns, so a journalled stage survives a
@@ -212,9 +218,9 @@ pub struct Committed {
 /// It keeps the temp's descriptor open: the commit checks that the name still points at that
 /// inode, re-applies a [`ModeSpec::Preserve`] / [`OwnerSpec::Preserve`] owner or mode that
 /// changed meanwhile, and takes the committed fingerprint from a descriptor, never from a
-/// second lookup by name. Dropping it unlinks a [`StageTag::Random`] temp (through `rustix`
-/// directly, outside the seam, because `Drop` has no `FsOps` handle); a [`StageTag::Tx`]
-/// stage stays for the journal.
+/// second lookup by name. Dropping it unlinks a [`StageTag::Random`] temp and its live marker
+/// (through `rustix` directly, outside the seam, because `Drop` has no `FsOps` handle); a
+/// [`StageTag::Tx`] stage stays for the journal.
 #[derive(Debug)]
 pub struct Staged {
     dir: Dir,
@@ -225,7 +231,8 @@ pub struct Staged {
     opts: WriteOpts,
     /// `(uid, gid, mode)` of the regular target as [`stage`] saw it, for `Preserve`.
     sampled: Option<(u32, u32, u32)>,
-    random: bool,
+    /// The live marker of a [`StageTag::Random`] temp (review B2-m2); `None` for a Tx stage.
+    marker: Option<LiveMarker>,
     renamed: bool,
     done: bool,
 }
@@ -252,8 +259,11 @@ impl Staged {
     /// compare-and-rename); that window is documented, not gated.
     pub fn commit<F: FsOps>(mut self, fs: &F, expect: &Expect) -> Result<Committed, FsError> {
         let result = self.commit_locked(fs, expect);
-        if result.is_err() && !self.renamed && self.random {
-            unlink_logged(fs, &self.dir, &self.temp_name);
+        if let Some(marker) = &self.marker {
+            if result.is_err() && !self.renamed {
+                unlink_logged(fs, &self.dir, &self.temp_name);
+            }
+            marker.remove(fs, &self.dir);
         }
         self.done = true;
         result
@@ -269,6 +279,9 @@ impl Staged {
             let now = current.filter(is_regular);
             if now.as_ref().map(ids) != self.sampled {
                 tracing::info!(path = %target.display(), "fs.commit.preserve_resampled");
+                if now.is_none() && self.opts.owner == OwnerSpec::Preserve {
+                    give_to_writer(fs, &self.dir, &temp_path, &self.temp_fd)?;
+                }
                 apply_owner_mode(fs, &temp_path, &self.temp_fd, &self.opts, now.as_ref())?;
                 fs.fsync(self.temp_fd.as_fd())
                     .map_err(|e| map_io(temp_path.clone(), FsOp::Fsync, e))?;
@@ -349,11 +362,16 @@ impl Staged {
         }
     }
 
-    /// Unlink the temp file (both tags).
+    /// Unlink the temp file (both tags), then the live marker of a [`StageTag::Random`] temp.
     pub fn abort<F: FsOps>(mut self, fs: &F) -> Result<(), FsError> {
         self.done = true;
-        fs.unlinkat(self.dir.as_fd(), &self.temp_name)
-            .map_err(|e| map_io(join(&self.dir, &self.temp_name), FsOp::Unlink, e))
+        let result = fs
+            .unlinkat(self.dir.as_fd(), &self.temp_name)
+            .map_err(|e| map_io(join(&self.dir, &self.temp_name), FsOp::Unlink, e));
+        if let Some(marker) = &self.marker {
+            marker.remove(fs, &self.dir);
+        }
+        result
     }
 
     /// Name of the temp file inside the directory (for the CORE-009 journal).
@@ -365,20 +383,21 @@ impl Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if self.done || !self.random {
+        let Some(marker) = &self.marker else {
+            return;
+        };
+        if self.done {
             return;
         }
-        let result = rustix::fs::unlinkat(
-            self.dir.as_fd(),
-            &self.temp_name,
-            rustix::fs::AtFlags::empty(),
-        );
-        if let Err(error) = result {
-            tracing::warn!(
-                path = %join(&self.dir, &self.temp_name).display(),
-                %error,
-                "fs.stage.drop_unlink_failed"
-            );
+        for name in [self.temp_name.as_c_str(), marker.name()] {
+            let result = rustix::fs::unlinkat(self.dir.as_fd(), name, rustix::fs::AtFlags::empty());
+            if let Err(error) = result {
+                tracing::warn!(
+                    path = %join(&self.dir, name).display(),
+                    %error,
+                    "fs.stage.drop_unlink_failed"
+                );
+            }
         }
     }
 }
@@ -423,7 +442,8 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
 ///
 /// ```no_run
 /// use ouro_config::fs::{Dir, Expect, RealFs, StageTag, WriteOpts, stage};
-/// let dir = Dir::open_user(&RealFs, std::path::Path::new("/tmp"))?;
+/// # fn config_dir() -> std::path::PathBuf { std::path::PathBuf::from("/") }
+/// let dir = Dir::open_user(&RealFs, &config_dir())?; // a private directory of the caller
 /// let staged = stage(&RealFs, &dir, c"example.toml", b"a = 1\n", &WriteOpts::default(), StageTag::Random)?;
 /// staged.commit(&RealFs, &Expect::Any)?;
 /// # Ok::<(), ouro_config::fs::FsError>(())
@@ -437,18 +457,19 @@ pub fn stage<F: FsOps>(
     tag: StageTag,
 ) -> Result<Staged, FsError> {
     check_name(dir, name, FsOp::OpenTemp)?;
-    dir.check_writable(FsOp::OpenTemp)?;
-    let random = tag == StageTag::Random;
-    let temp_name = match &tag {
+    dir.check_writable(fs, FsOp::OpenTemp)?;
+    let staged_dir = dir.try_clone()?;
+    let (temp_name, marker) = match &tag {
         StageTag::Random => {
             remove_stale_temps(fs, dir);
-            random_temp_name(dir, name)?
+            let temp_name = random_temp_name(dir, name)?;
+            let marker = LiveMarker::create(fs, dir, &temp_name)?;
+            (temp_name, Some(marker))
         }
-        StageTag::Tx(tx) => tx_stage_name(name, tx),
+        StageTag::Tx(tx) => (tx_stage_name(name, tx), None),
     };
-    let staged_dir = dir.try_clone()?;
     let temp_path = join(dir, &temp_name);
-    let fd = fs
+    let opened = fs
         .openat2(
             dir.as_fd(),
             &temp_name,
@@ -461,12 +482,20 @@ pub fn stage<F: FsOps>(
             Mode::from_bits_truncate(0o600),
             BENEATH,
         )
-        .map_err(|e| map_io(temp_path.clone(), FsOp::OpenTemp, e))?;
+        .map_err(|e| map_io(temp_path.clone(), FsOp::OpenTemp, e));
+    let fd = match opened {
+        Ok(fd) => fd,
+        Err(error) => {
+            if let Some(marker) = &marker {
+                marker.remove(fs, dir);
+            }
+            return Err(error);
+        }
+    };
     let digest = sha256(bytes);
-    let filled = mark_live(fs, &fd, &temp_path, random)
-        .and_then(|()| fill_temp(fs, dir, name, &temp_name, &fd, bytes, opts, &digest))
-        .and_then(|sampled| {
-            if !random {
+    let filled =
+        fill_temp(fs, dir, name, &temp_name, &fd, bytes, opts, &digest).and_then(|sampled| {
+            if marker.is_none() {
                 fsync_dir(fs, dir)?;
             }
             Ok(sampled)
@@ -476,6 +505,9 @@ pub fn stage<F: FsOps>(
         Err(error) => {
             drop(fd);
             unlink_logged(fs, dir, &temp_name);
+            if let Some(marker) = &marker {
+                marker.remove(fs, dir);
+            }
             return Err(error);
         }
     };
@@ -488,25 +520,40 @@ pub fn stage<F: FsOps>(
         digest,
         opts: *opts,
         sampled,
-        random,
+        marker,
         renamed: false,
         done: false,
     })
 }
 
-/// A [`StageTag::Random`] temp carries a shared `flock` while its [`Staged`] lives, so the
-/// stray sweep of another writer can tell it from a stray (review B-m1).
-fn mark_live<F: FsOps>(
+/// Give the temp to the writing process, as every new file is (review n3): the effective uid
+/// and the group a file created in `dir` gets (the directory's group when it is setgid, the
+/// effective gid otherwise). For a target that vanished after [`stage`] gave the temp its
+/// owner.
+fn give_to_writer<F: FsOps>(
     fs: &F,
-    fd: &OwnedFd,
+    dir: &Dir,
     temp_path: &std::path::Path,
-    random: bool,
+    fd: &OwnedFd,
 ) -> Result<(), FsError> {
-    if !random {
-        return Ok(());
+    let err = |op| move |e| map_io(temp_path.to_path_buf(), op, e);
+    let parent = fs.fstat(dir.as_fd()).map_err(err(FsOp::Stat))?;
+    let gid = if parent.st_mode & 0o2000 != 0 {
+        parent.st_gid
+    } else {
+        rustix::process::getegid().as_raw()
+    };
+    let uid = fs.geteuid();
+    let temp = fs.fstat(fd.as_fd()).map_err(err(FsOp::Stat))?;
+    if (temp.st_uid, temp.st_gid) != (uid, gid) {
+        fs.fchown(
+            fd.as_fd(),
+            Some(Uid::from_raw(uid)),
+            Some(Gid::from_raw(gid)),
+        )
+        .map_err(err(FsOp::Chown))?;
     }
-    fs.flock(fd.as_fd(), FlockOperation::NonBlockingLockShared)
-        .map_err(|e| map_io(temp_path.to_path_buf(), FsOp::Lock, e))
+    Ok(())
 }
 
 /// Whether `opts` keeps anything of the existing target.
@@ -612,7 +659,8 @@ fn apply_owner_mode<F: FsOps>(
 ///
 /// ```no_run
 /// use ouro_config::fs::{Dir, Expect, RealFs, WriteOpts, atomic_replace};
-/// let dir = Dir::open_user(&RealFs, std::path::Path::new("/tmp"))?;
+/// # fn config_dir() -> std::path::PathBuf { std::path::PathBuf::from("/") }
+/// let dir = Dir::open_user(&RealFs, &config_dir())?; // a private directory of the caller
 /// atomic_replace(&RealFs, &dir, c"example.toml", b"a = 1\n", &WriteOpts::default(), &Expect::Any)?;
 /// # Ok::<(), ouro_config::fs::FsError>(())
 /// ```
