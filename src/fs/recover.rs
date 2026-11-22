@@ -11,9 +11,8 @@ use super::dir::{BENEATH, Dir, check_name, join};
 use super::error::{FsError, FsOp, FsUnsafeRule, map_io};
 use super::lock::DirLock;
 use super::ops::{FsOps, Stat};
-use super::writer::{
-    Expect, Fingerprint, OwnerSpec, STAGE_SUFFIX, TxId, fingerprint, sha256, tx_stage_name,
-};
+use super::temps::{STAGE_SUFFIX, tx_stage_name};
+use super::writer::{Expect, Fingerprint, OwnerSpec, TxId, fingerprint, sha256};
 
 /// Largest file [`read_back`] and fingerprint checks read (64 MiB).
 pub(crate) const MAX_CHECK_BYTES: u64 = 64 * 1024 * 1024;

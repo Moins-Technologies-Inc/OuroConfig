@@ -24,6 +24,7 @@ mod error;
 mod lock;
 mod ops;
 mod recover;
+mod temps;
 mod writer;
 
 pub use dir::{Dir, DirTrust, Root};
