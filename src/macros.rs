@@ -71,6 +71,8 @@ macro_rules! section {
             )*
         }
 
+        impl $crate::__private::Sealed for $name {}
+
         impl $crate::Section for $name {
             const NAMESPACE: &'static str = $ns;
             const VERSION: u32 = $ver;
@@ -188,7 +190,7 @@ macro_rules! app_name {
         const {
             ::core::assert!(
                 $crate::AppName::is_valid($name),
-                "invalid Ouro app name (expected [a-z][a-z0-9_-], at most 32 bytes)"
+                "invalid Ouro app name (expected [a-z][a-z0-9_-], at most 32 bytes, not system or hosts)"
             );
             $crate::AppName::__checked($name)
         }

@@ -81,4 +81,7 @@ pub use trust::SystemRoot;
 pub mod __private {
     pub use serde;
     pub use toml_edit;
+
+    /// Seal of [`crate::Section`]: implemented by [`crate::section!`] only (R6).
+    pub trait Sealed {}
 }

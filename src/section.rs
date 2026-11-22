@@ -29,7 +29,9 @@ use crate::key::KeyMeta;
 ///     fn validate(&self, _errors: &mut Vec<ouro_config::FieldError>) {}
 /// }
 /// ```
-pub trait Section: Serialize + DeserializeOwned + Default + Send + Sync + 'static {
+pub trait Section:
+    crate::__private::Sealed + Serialize + DeserializeOwned + Default + Send + Sync + 'static
+{
     /// Namespace (`render`, `modules.wifi`).
     const NAMESPACE: &'static str;
     /// Schema version of the namespace.
@@ -205,7 +207,8 @@ fn overlaps(a: &str, b: &str) -> bool {
     prefix(a, b) || prefix(b, a)
 }
 
-/// A validated application name (`[a-z][a-z0-9_-]{0,31}`). In System trust it selects
+/// A validated application name (`[a-z][a-z0-9_-]{0,31}`, except the reserved `system` and
+/// `hosts`). In System trust it selects
 /// `/etc/ouro/<app>.toml`. Use [`crate::app_name!`] for a compile-time checked constant.
 ///
 /// ```
@@ -218,11 +221,16 @@ fn overlaps(a: &str, b: &str) -> bool {
 pub struct AppName(&'static str);
 
 impl AppName {
-    /// Whether `name` matches `[a-z][a-z0-9_-]{0,31}` (usable in `const` context).
+    /// Whether `name` matches `[a-z][a-z0-9_-]{0,31}` and is not reserved (usable in `const`
+    /// context). `system` and `hosts` are reserved: `/etc/ouro/system.toml` is the shared half
+    /// of every System-trust pair and `/etc/ouro/hosts/` holds the host layer.
     #[must_use]
     pub const fn is_valid(name: &str) -> bool {
         let bytes = name.as_bytes();
         if bytes.len() > 32 {
+            return false;
+        }
+        if let b"system" | b"hosts" = bytes {
             return false;
         }
         let [first, rest @ ..] = bytes else {
