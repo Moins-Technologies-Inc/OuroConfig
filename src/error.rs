@@ -172,6 +172,11 @@ impl fmt::Display for Location {
 }
 
 /// Typed error of the store and of the configuration API.
+///
+/// Logging (security review B-m8, residual until acceptance 9): the `Display` text of some
+/// variants quotes the refused value (a wrong-type value read in System trust, for example).
+/// Root and PAM callers log a `ConfigError` by its variant and key, never with `Display`,
+/// until `sensitive` keys are redacted.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// `app` does not match `[a-z][a-z0-9_-]{0,31}`.
