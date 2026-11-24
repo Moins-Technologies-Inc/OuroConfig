@@ -284,6 +284,28 @@ impl FsError {
 
     /// Whether the target was replaced or unlinked although the call failed
     /// ([`FsError::CommittedUnverified`]); every other error means nothing changed.
+    ///
+    /// ```
+    /// use ouro_config::fs::{FsError, FsOp};
+    /// let tmp = tempfile::tempdir()?;
+    /// let target = tmp.path().join("a.toml");
+    /// let pre = FsError::NotFound {
+    ///     path: target.clone(),
+    ///     op: FsOp::Unlink,
+    /// };
+    /// assert!(!pre.is_committed());
+    /// let post = FsError::CommittedUnverified {
+    ///     path: target,
+    ///     durable: false,
+    ///     source: Box::new(FsError::Io {
+    ///         path: tmp.path().to_path_buf(),
+    ///         op: FsOp::FsyncDir,
+    ///         source: std::io::Error::from_raw_os_error(5),
+    ///     }),
+    /// };
+    /// assert!(post.is_committed());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub const fn is_committed(&self) -> bool {
         matches!(self, Self::CommittedUnverified { .. })

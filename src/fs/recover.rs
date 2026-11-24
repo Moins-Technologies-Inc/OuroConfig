@@ -148,12 +148,24 @@ pub fn staged_files<F: FsOps>(
 /// [`FsError::CommittedUnverified`] with `durable: false` ([`FsError::is_committed`]); every
 /// other error means nothing was unlinked (CORE-003 R75-5).
 ///
-/// ```no_run
-/// use ouro_config::fs::{Dir, OwnerSpec, RealFs, TxId, discard_staged};
-/// # fn config_dir() -> std::path::PathBuf { std::path::PathBuf::from("/") }
-/// let dir = Dir::open_user(&RealFs, &config_dir())?; // a private directory of the caller
-/// discard_staged(&RealFs, &dir, &TxId::new("tx1")?, c"a.toml", OwnerSpec::Preserve)?;
-/// # Ok::<(), ouro_config::fs::FsError>(())
+/// ```
+/// use ouro_config::fs::{
+///     Dir, OwnerSpec, RealFs, StageTag, TxId, WriteOpts, discard_staged, stage,
+/// };
+/// let tmp = tempfile::tempdir()?;
+/// let dir = Dir::open_user(&RealFs, tmp.path())?;
+/// let tx = TxId::new("tx1")?;
+/// let staged = stage(
+///     &RealFs,
+///     &dir,
+///     c"a.toml",
+///     b"a = 1\n",
+///     &WriteOpts::default(),
+///     StageTag::Tx(tx.clone()),
+/// )?;
+/// drop(staged);
+/// discard_staged(&RealFs, &dir, &tx, c"a.toml", OwnerSpec::Preserve)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn discard_staged<F: FsOps>(
     fs: &F,
@@ -204,12 +216,14 @@ pub fn discard_staged<F: FsOps>(
 /// (the directory `fsync`) is [`FsError::CommittedUnverified`] with `durable: false`
 /// ([`FsError::is_committed`]); every other error means nothing was unlinked (CORE-003 R75-5).
 ///
-/// ```no_run
+/// ```
 /// use ouro_config::fs::{Dir, Expect, RealFs, remove};
-/// # fn config_dir() -> std::path::PathBuf { std::path::PathBuf::from("/") }
-/// let dir = Dir::open_user(&RealFs, &config_dir())?; // a private directory of the caller
+/// let tmp = tempfile::tempdir()?;
+/// std::fs::write(tmp.path().join("old.toml"), b"a = 1\n")?;
+/// let dir = Dir::open_user(&RealFs, tmp.path())?;
 /// remove(&RealFs, &dir, c"old.toml", &Expect::Any)?;
-/// # Ok::<(), ouro_config::fs::FsError>(())
+/// assert!(!tmp.path().join("old.toml").exists());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn remove<F: FsOps>(fs: &F, dir: &Dir, name: &CStr, expect: &Expect) -> Result<(), FsError> {
     check_name(dir, name, FsOp::Unlink)?;
