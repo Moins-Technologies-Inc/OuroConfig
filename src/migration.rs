@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use toml_edit::Table;
+use toml_edit::{Item, Table, Value};
 
 /// One declarative schema-migration operation on a configuration table.
 ///
@@ -143,25 +143,247 @@ pub enum MigrationError {
     },
 }
 
+/// An item moved out of its source namespace by [`MigrationOp::Move`].
+pub(crate) struct MovedItem {
+    pub(crate) to_namespace: &'static str,
+    pub(crate) to: &'static str,
+    pub(crate) item: Item,
+}
+
 /// Apply declarative migrations from version `from` to version `to` on `table` in memory.
 ///
 /// On any error, `table` is rolled back to its exact pre-call contents.
 ///
-/// ```no_run
+/// ```
 /// use ouro_config::{Migration, MigrationOp, apply_migrations};
-/// use ouro_config::__private::toml_edit::Table;
+/// use ouro_config::toml::{Item, Table, Value};
 /// let mut table = Table::new();
-/// apply_migrations(&mut table, 1, 1, &[])?;
+/// table.insert("old", Item::Value(Value::from("ok")));
+/// let ms = [Migration {
+///     from: 1,
+///     to: 2,
+///     ops: &[MigrationOp::Rename { from: "old", to: "new" }],
+/// }];
+/// apply_migrations(&mut table, 1, 2, &ms)?;
+/// assert_eq!(table.get("new").and_then(Item::as_str), Some("ok"));
 /// # Ok::<(), ouro_config::MigrationError>(())
 /// ```
 pub fn apply_migrations(
-    _table: &mut Table,
+    table: &mut Table,
     from: u32,
     to: u32,
-    _ms: &[Migration],
+    ms: &[Migration],
 ) -> Result<(), MigrationError> {
-    if from == to {
-        return Ok(());
+    let mut working = table.clone();
+    let moved = run_migrations(&mut working, from, to, ms, false)?;
+    debug_assert!(moved.is_empty());
+    *table = working;
+    Ok(())
+}
+
+/// Like [`apply_migrations`], but captures [`MigrationOp::Move`] targets separately so the store
+/// can insert them into sibling namespaces of the same layer.
+pub(crate) fn apply_migrations_with_moves(
+    table: &mut Table,
+    from: u32,
+    to: u32,
+    ms: &[Migration],
+) -> Result<Vec<MovedItem>, MigrationError> {
+    let mut working = table.clone();
+    let moved = run_migrations(&mut working, from, to, ms, true)?;
+    *table = working;
+    Ok(moved)
+}
+
+/// Core transactional migration loop operating on a cloned working table.
+fn run_migrations(
+    working: &mut Table,
+    from: u32,
+    to: u32,
+    ms: &[Migration],
+    collect_moves: bool,
+) -> Result<Vec<MovedItem>, MigrationError> {
+    for step in ms {
+        if step.from >= step.to {
+            return Err(MigrationError::InvalidStep {
+                from: step.from,
+                to: step.to,
+            });
+        }
     }
-    Err(MigrationError::NoPath { from, to })
+    if from > to {
+        return Err(MigrationError::Downgrade { from, to });
+    }
+    if from == to {
+        return Ok(Vec::new());
+    }
+
+    let mut current = from;
+    let mut moved = Vec::new();
+    while current < to {
+        let Some(step) = ms
+            .iter()
+            .filter(|m| m.from == current && m.to <= to)
+            .max_by_key(|m| m.to)
+        else {
+            return Err(MigrationError::NoPath { from: current, to });
+        };
+        for op in step.ops {
+            apply_op(working, *op, collect_moves, &mut moved)?;
+        }
+        current = step.to;
+    }
+
+    if working.contains_key("version") {
+        working.insert("version", Item::Value(Value::from(i64::from(to))));
+    }
+    Ok(moved)
+}
+
+/// Execute one [`MigrationOp`] on `table`.
+fn apply_op(
+    table: &mut Table,
+    op: MigrationOp,
+    collect_moves: bool,
+    moved: &mut Vec<MovedItem>,
+) -> Result<(), MigrationError> {
+    match op {
+        MigrationOp::Rename { from, to } => {
+            let from_segs: Vec<&str> = from.split('.').collect();
+            let to_segs: Vec<&str> = to.split('.').collect();
+            if get_dotted(table, &from_segs).is_none() {
+                return Ok(());
+            }
+            if from_segs != to_segs && get_dotted(table, &to_segs).is_some() {
+                return Err(MigrationError::Conflict {
+                    source_key: from.to_owned(),
+                    target: to.to_owned(),
+                });
+            }
+            if let Some(item) = remove_dotted(table, &from_segs) {
+                insert_dotted(table, &to_segs, item);
+            }
+            Ok(())
+        }
+        MigrationOp::Move {
+            from,
+            to_namespace,
+            to,
+        } => {
+            let from_segs: Vec<&str> = from.split('.').collect();
+            if get_dotted(table, &from_segs).is_none() {
+                return Ok(());
+            }
+            if collect_moves {
+                if moved
+                    .iter()
+                    .any(|m| m.to_namespace == to_namespace && m.to == to)
+                {
+                    return Err(MigrationError::Conflict {
+                        source_key: from.to_owned(),
+                        target: format!("{to_namespace}.{to}"),
+                    });
+                }
+                if let Some(item) = remove_dotted(table, &from_segs) {
+                    moved.push(MovedItem {
+                        to_namespace,
+                        to,
+                        item,
+                    });
+                }
+            } else {
+                let mut target_segs: Vec<&str> = Vec::new();
+                if !to_namespace.is_empty() {
+                    target_segs.extend(to_namespace.split('.'));
+                }
+                target_segs.extend(to.split('.'));
+                if get_dotted(table, &target_segs).is_some() {
+                    return Err(MigrationError::Conflict {
+                        source_key: from.to_owned(),
+                        target: target_segs.join("."),
+                    });
+                }
+                if let Some(item) = remove_dotted(table, &from_segs) {
+                    insert_dotted(table, &target_segs, item);
+                }
+            }
+            Ok(())
+        }
+        MigrationOp::Remove { key } => {
+            let segs: Vec<&str> = key.split('.').collect();
+            let _ = remove_dotted(table, &segs);
+            Ok(())
+        }
+        MigrationOp::MapValue { key, map } => {
+            let segs: Vec<&str> = key.split('.').collect();
+            if let Some(item) = get_dotted_mut(table, &segs) {
+                map(item)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Look up a dotted path inside `table`.
+fn get_dotted<'a>(table: &'a Table, segs: &[&str]) -> Option<&'a Item> {
+    let (first, rest) = segs.split_first()?;
+    let mut item = table.get(first)?;
+    for seg in rest {
+        item = item.as_table_like()?.get(seg)?;
+    }
+    Some(item)
+}
+
+/// Mutably look up a dotted path inside `table`.
+fn get_dotted_mut<'a>(table: &'a mut Table, segs: &[&str]) -> Option<&'a mut Item> {
+    let (first, rest) = segs.split_first()?;
+    let mut item = table.get_mut(first)?;
+    for seg in rest {
+        if item.as_value().is_some_and(Value::is_inline_table)
+            && let Item::Value(Value::InlineTable(inline)) = std::mem::take(item)
+        {
+            *item = Item::Table(inline.into_table());
+        }
+        item = item.as_table_mut()?.get_mut(seg)?;
+    }
+    Some(item)
+}
+
+/// Remove and return the item at dotted path `segs` inside `table`.
+fn remove_dotted(table: &mut Table, segs: &[&str]) -> Option<Item> {
+    let (last, parents) = segs.split_last()?;
+    let mut cur = table;
+    for seg in parents {
+        let entry = cur.get_mut(seg)?;
+        if entry.as_value().is_some_and(Value::is_inline_table)
+            && let Item::Value(Value::InlineTable(inline)) = std::mem::take(entry)
+        {
+            *entry = Item::Table(inline.into_table());
+        }
+        cur = entry.as_table_mut()?;
+    }
+    cur.remove(last)
+}
+
+/// Insert `item` at dotted path `segs` inside `table`, creating intermediate tables as needed.
+fn insert_dotted(table: &mut Table, segs: &[&str], item: Item) {
+    let Some((last, parents)) = segs.split_last() else {
+        return;
+    };
+    let mut cur = table;
+    for seg in parents {
+        let entry = cur.entry(seg).or_insert_with(|| Item::Table(Table::new()));
+        if !entry.is_table() {
+            let converted = match std::mem::take(entry) {
+                Item::Value(Value::InlineTable(inline)) => inline.into_table(),
+                _ => Table::new(),
+            };
+            *entry = Item::Table(converted);
+        }
+        let Some(next) = entry.as_table_mut() else {
+            return;
+        };
+        cur = next;
+    }
+    cur.insert(last, item);
 }

@@ -148,10 +148,8 @@ pub(crate) enum LoadError {
 #[derive(Clone, Copy)]
 pub struct SectionInfo {
     pub(crate) namespace: &'static str,
-    #[expect(dead_code, reason = "used in migration slice")]
     pub(crate) version: u32,
     pub(crate) keys: fn() -> &'static [KeyMeta],
-    #[expect(dead_code, reason = "used in migration slice")]
     pub(crate) migrations: fn() -> &'static [Migration],
     pub(crate) defaults: fn() -> Result<Table, ConfigError>,
     pub(crate) load: fn(&Table) -> Result<Erased, LoadError>,

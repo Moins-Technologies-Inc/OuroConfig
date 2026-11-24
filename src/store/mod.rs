@@ -193,8 +193,14 @@ impl Store {
             }
         };
         let trust = opts.trust();
-        let resolved =
-            resolve::resolve(registry, &inputs, trust, strict, &mut warnings, &mut files)?;
+        let resolved = resolve::resolve(
+            registry,
+            &mut inputs,
+            trust,
+            strict,
+            &mut warnings,
+            &mut files,
+        )?;
         let metas = registry
             .sections()
             .iter()
@@ -220,7 +226,7 @@ impl Store {
             sections: resolved.sections,
             metas,
             files,
-            read_only_namespaces: BTreeSet::new(),
+            read_only_namespaces: resolved.read_only_namespaces,
         };
         Ok((store, warnings))
     }

@@ -2,13 +2,17 @@
 //! offending values one by one (User trust) or failing closed (System trust).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use toml_edit::Table;
 
 use super::Trust;
-use super::layers::{LayerFile, LayerInput, Refused};
+use super::layers::{LayerFile, LayerInput, Leaf, Refused, walk};
 use super::merge::{Merged, insert, item_at, merge, namespace_table, relative_to};
 use crate::DevBacktrace;
 use crate::error::{ConfigError, ConfigWarning, FieldError};
 use crate::key::{KeyPath, Rejected, Source};
+use crate::migration::apply_migrations_with_moves;
 use crate::section::{Erased, LoadError, Registry, SectionInfo};
 
 /// Result of [`resolve`].
@@ -16,6 +20,7 @@ pub(crate) struct Resolved {
     pub(crate) merged: Merged,
     pub(crate) sections: BTreeMap<&'static str, Erased>,
     pub(crate) rejected: BTreeMap<KeyPath, Vec<Rejected>>,
+    pub(crate) read_only_namespaces: BTreeSet<&'static str>,
 }
 
 /// Why a value is refused.
@@ -158,12 +163,22 @@ fn defaults_bug(key: &KeyPath, reason: &str) -> ConfigError {
 /// Resolve `inputs` (index 0 = defaults) against `registry`.
 pub(crate) fn resolve(
     registry: &Registry,
-    inputs: &[LayerInput],
+    inputs: &mut [LayerInput],
     trust: Trust,
     strict: bool,
     warnings: &mut Vec<ConfigWarning>,
     files: &mut [LayerFile],
 ) -> Result<Resolved, ConfigError> {
+    let mut read_only_namespaces = BTreeSet::new();
+    let mut migrated = BTreeSet::new();
+    prepare_versions(
+        registry,
+        inputs,
+        trust,
+        warnings,
+        &mut read_only_namespaces,
+        &mut migrated,
+    )?;
     let mut ctx = Ctx {
         inputs,
         trust,
@@ -174,7 +189,7 @@ pub(crate) fn resolve(
     };
     check_unknown(registry, &mut ctx, strict)?;
     loop {
-        let merged = merge(inputs, &ctx.excluded);
+        let merged = merge(ctx.inputs, &ctx.excluded);
         let mut sections = BTreeMap::new();
         let mut refused_any = false;
         for info in registry.sections() {
@@ -203,7 +218,7 @@ pub(crate) fn resolve(
                 }
                 Err(LoadError::Deserialize(message)) => {
                     if let Some((input, key, reason, pos)) =
-                        relocate_via_file_view(info, ctx.inputs, &ctx.excluded, &merged)
+                        relocate_via_file_view(info, ctx.inputs, &ctx.excluded, &migrated, &merged)
                     {
                         ctx.refuse(
                             input,
@@ -233,9 +248,175 @@ pub(crate) fn resolve(
                 merged,
                 sections,
                 rejected: ctx.rejected,
+                read_only_namespaces,
             });
         }
     }
+}
+
+/// Extract a file path (or source label) for version warnings.
+fn source_path(source: &Source) -> PathBuf {
+    match source {
+        Source::File(path) => path.clone(),
+        other => PathBuf::from(other.to_string()),
+    }
+}
+
+/// Apply per-layer declarative migrations (`version < S::VERSION`) and detect newer-than-binary
+/// namespaces (`version > S::VERSION`) in memory without touching disk.
+fn prepare_versions(
+    registry: &Registry,
+    inputs: &mut [LayerInput],
+    trust: Trust,
+    warnings: &mut Vec<ConfigWarning>,
+    read_only_namespaces: &mut BTreeSet<&'static str>,
+    migrated: &mut BTreeSet<(usize, &'static str)>,
+) -> Result<(), ConfigError> {
+    for (index, input) in inputs.iter_mut().enumerate().skip(1) {
+        for info in registry.sections() {
+            let version_key = KeyPath::field(info.namespace, "version");
+            let Some(pos) = input.leaves.iter().position(|l| l.key == version_key) else {
+                continue;
+            };
+            let version_leaf = input.leaves.remove(pos);
+            let parsed_version = version_leaf
+                .item
+                .as_integer()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n >= 1);
+            let Some(found) = parsed_version else {
+                let message = "expected positive integer schema version".to_owned();
+                if trust == Trust::System {
+                    return Err(ConfigError::Deserialize {
+                        key: version_key,
+                        location: input.location(Some(&version_leaf)),
+                        message,
+                        backtrace: DevBacktrace::capture(),
+                    });
+                }
+                tracing::warn!(
+                    layer = %input.layer,
+                    source = %input.source,
+                    key = %version_key,
+                    kind = "invalid_version",
+                    "config.value_refused"
+                );
+                warnings.push(ConfigWarning::Broken {
+                    layer: input.layer,
+                    path: source_path(&input.source),
+                    line: version_leaf.line,
+                    col: version_leaf.col,
+                    key: Some(version_key),
+                    reason: message,
+                });
+                continue;
+            };
+
+            if found == info.version {
+                continue;
+            }
+            if found > info.version {
+                read_only_namespaces.insert(info.namespace);
+                tracing::warn!(
+                    layer = %input.layer,
+                    namespace = info.namespace,
+                    found,
+                    supported = info.version,
+                    "config.newer_version"
+                );
+                warnings.push(ConfigWarning::NewerVersion {
+                    layer: input.layer,
+                    path: source_path(&input.source),
+                    namespace: info.namespace,
+                    found,
+                    supported: info.version,
+                });
+                continue;
+            }
+
+            // `found < info.version`: migrate this layer's namespace table in memory.
+            let mut ns_table = Table::new();
+            for leaf in &input.leaves {
+                if let Some(rel) = relative_to(&leaf.key, info.namespace) {
+                    insert(&mut ns_table, &rel, leaf.item.clone());
+                }
+            }
+            match apply_migrations_with_moves(
+                &mut ns_table,
+                found,
+                info.version,
+                (info.migrations)(),
+            ) {
+                Ok(moved) => {
+                    tracing::info!(
+                        layer = %input.layer,
+                        namespace = info.namespace,
+                        from = found,
+                        to = info.version,
+                        "config.migrated"
+                    );
+                    input
+                        .leaves
+                        .retain(|l| relative_to(&l.key, info.namespace).is_none());
+                    let ns_prefix = KeyPath::from_segments(info.namespace.split('.'));
+                    walk(&ns_table, &ns_prefix, None, &mut input.leaves);
+                    for entry in moved {
+                        let mut segs: Vec<String> = Vec::new();
+                        if !entry.to_namespace.is_empty() {
+                            segs.extend(entry.to_namespace.split('.').map(str::to_owned));
+                        }
+                        segs.extend(entry.to.split('.').map(str::to_owned));
+                        let target_key = KeyPath::from_segments(segs);
+                        if let Some(sub) = entry.item.as_table_like() {
+                            walk(sub, &target_key, None, &mut input.leaves);
+                        } else {
+                            input.leaves.push(Leaf {
+                                key: target_key,
+                                item: entry.item,
+                                line: version_leaf.line,
+                                col: version_leaf.col,
+                                lines: None,
+                            });
+                        }
+                    }
+                    migrated.insert((index, info.namespace));
+                }
+                Err(err) => {
+                    tracing::error!(
+                        layer = %input.layer,
+                        namespace = info.namespace,
+                        from = found,
+                        to = info.version,
+                        error = %err,
+                        "config.migration_failed"
+                    );
+                    if trust == Trust::System {
+                        return Err(ConfigError::Migration {
+                            namespace: info.namespace,
+                            from: found,
+                            to: info.version,
+                            location: input.location(Some(&version_leaf)),
+                            source: Box::new(err),
+                            backtrace: DevBacktrace::capture(),
+                        });
+                    }
+                    // User trust: drop this namespace from this layer so lower layers apply.
+                    input
+                        .leaves
+                        .retain(|l| relative_to(&l.key, info.namespace).is_none());
+                    warnings.push(ConfigWarning::MigrationFailed {
+                        layer: input.layer,
+                        path: source_path(&input.source),
+                        namespace: info.namespace,
+                        from: found,
+                        to: info.version,
+                        reason: err.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The `(input, leaf)` pairs to refuse for a validation error on `key`.
@@ -280,6 +461,7 @@ fn relocate_via_file_view(
     info: &SectionInfo,
     inputs: &[LayerInput],
     excluded: &BTreeSet<(usize, KeyPath)>,
+    migrated: &BTreeSet<(usize, &'static str)>,
     merged: &Merged,
 ) -> Option<(usize, KeyPath, String, (Option<u32>, Option<u32>))> {
     let mut contributing: Vec<usize> = merged
@@ -292,6 +474,9 @@ fn relocate_via_file_view(
     contributing.sort_unstable();
     contributing.dedup();
     for index in contributing.into_iter().rev() {
+        if migrated.contains(&(index, info.namespace)) {
+            continue;
+        }
         let input = inputs.get(index)?;
         let Some(raw) = &input.raw else {
             continue;
