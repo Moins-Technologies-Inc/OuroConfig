@@ -77,6 +77,18 @@
 ///     }
 /// }
 /// ```
+///
+/// A field named `version` is reserved for schema versioning (A-F8):
+///
+/// ```compile_fail
+/// ouro_config::section! {
+///     /// Reserved field name.
+///     pub struct BadVerField in "badverfield" (version = 1) {
+///         /// Conflicts with schema version header.
+///         version: u32 = 1, reload = hot;
+///     }
+/// }
+/// ```
 #[macro_export]
 macro_rules! section {
     (
