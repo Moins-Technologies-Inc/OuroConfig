@@ -30,6 +30,8 @@ pub(crate) struct LayerInput {
     pub(crate) leaves: Vec<Leaf>,
     /// Index into the store's repairable files.
     pub(crate) file: Option<usize>,
+    /// Raw UTF-8 TOML text of a file input, kept for spanned `Section::FileView` relocation.
+    pub(crate) raw: Option<String>,
 }
 
 impl LayerInput {
@@ -147,19 +149,7 @@ pub(crate) fn walk(
 
 /// 1-based line and column (in characters) of byte offset `at` in `raw`.
 pub(crate) fn line_col(raw: &str, at: usize) -> (u32, u32) {
-    let before = raw.get(..at.min(raw.len())).unwrap_or(raw);
-    let line = before.matches('\n').count().saturating_add(1);
-    let col = before
-        .rsplit('\n')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .count()
-        .saturating_add(1);
-    (
-        u32::try_from(line).unwrap_or(u32::MAX),
-        u32::try_from(col).unwrap_or(u32::MAX),
-    )
+    crate::toml::line_col(raw, at)
 }
 
 /// A value as TOML text, without surrounding whitespace or comments.
@@ -187,6 +177,7 @@ pub(crate) fn defaults_input(registry: &Registry) -> Result<LayerInput, ConfigEr
         source: Source::Defaults,
         leaves,
         file: None,
+        raw: None,
     })
 }
 
@@ -207,6 +198,7 @@ pub(crate) fn single_value(source: Source, key: KeyPath, raw: &str) -> LayerInpu
             lines: None,
         }],
         file: None,
+        raw: None,
     }
 }
 

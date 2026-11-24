@@ -67,8 +67,67 @@ impl<S: Section> std::fmt::Debug for NamespaceFileView<S> {
 
 impl<'de, S: Section> serde::Deserialize<'de> for NamespaceFileView<S> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let _ = deserializer.deserialize_ignored_any(serde::de::IgnoredAny)?;
+        let seed = NamespaceSeed::<S> {
+            remaining: S::NAMESPACE,
+            _marker: std::marker::PhantomData,
+        };
+        serde::de::DeserializeSeed::deserialize(seed, deserializer)?;
         Ok(Self(std::marker::PhantomData))
+    }
+}
+
+/// Recursive `DeserializeSeed` descending along `remaining` (`"render"` or `"modules.wifi"`).
+struct NamespaceSeed<S: Section> {
+    remaining: &'static str,
+    _marker: std::marker::PhantomData<S>,
+}
+
+impl<'de, S: Section> serde::de::DeserializeSeed<'de> for NamespaceSeed<S> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct NsVisitor<S: Section> {
+            remaining: &'static str,
+            _marker: std::marker::PhantomData<S>,
+        }
+
+        impl<'de, S: Section> serde::de::Visitor<'de> for NsVisitor<S> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a configuration table")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let (target, tail) = match self.remaining.split_once('.') {
+                    Some((head, rest)) => (head, Some(rest)),
+                    None => (self.remaining, None),
+                };
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == target {
+                        match tail {
+                            Some(rest) => {
+                                map.next_value_seed(NamespaceSeed::<S> {
+                                    remaining: rest,
+                                    _marker: std::marker::PhantomData,
+                                })?;
+                            }
+                            None => {
+                                let _: S = map.next_value()?;
+                            }
+                        }
+                    } else {
+                        let _: serde::de::IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_map(NsVisitor::<S> {
+            remaining: self.remaining,
+            _marker: std::marker::PhantomData,
+        })
     }
 }
 
@@ -96,6 +155,7 @@ pub struct SectionInfo {
     pub(crate) migrations: fn() -> &'static [Migration],
     pub(crate) defaults: fn() -> Result<Table, ConfigError>,
     pub(crate) load: fn(&Table) -> Result<Erased, LoadError>,
+    pub(crate) relocate: fn(toml_edit::Document<String>) -> Option<crate::toml::Located>,
 }
 
 impl SectionInfo {
@@ -109,8 +169,14 @@ impl SectionInfo {
             migrations: S::migrations,
             defaults: defaults_of::<S>,
             load: load_of::<S>,
+            relocate: relocate_of::<S>,
         }
     }
+}
+
+/// Relocate a deserialisation error in one layer document via [`Section::FileView`].
+fn relocate_of<S: Section>(doc: toml_edit::Document<String>) -> Option<crate::toml::Located> {
+    crate::toml::from_document::<S::FileView>(doc).err()
 }
 
 /// `S::default()` as a TOML table (the defaults layer of the namespace).

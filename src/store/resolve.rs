@@ -59,14 +59,24 @@ impl Ctx<'_> {
         key: &KeyPath,
         reason: String,
         kind: Kind,
+        override_pos: Option<(Option<u32>, Option<u32>)>,
     ) -> Result<(), ConfigError> {
         let input = self
             .inputs
             .get(index)
             .ok_or_else(|| defaults_bug(key, &reason))?;
         let leaf = input.leaves.iter().find(|l| &l.key == key);
+        let (line, col) = match (leaf, override_pos) {
+            (Some(l), _) => (l.line, l.col),
+            (None, Some((line, col))) => (line, col),
+            (None, None) => (None, None),
+        };
         if self.trust == Trust::System || input.source == Source::Defaults {
-            let location = input.location(leaf);
+            let mut location = input.location(leaf);
+            if leaf.is_none() {
+                location.line = line;
+                location.col = col;
+            }
             return Err(match kind {
                 Kind::Unknown => ConfigError::StrictUnknownKey {
                     key: key.clone(),
@@ -92,8 +102,8 @@ impl Ctx<'_> {
             Source::File(path) => ConfigWarning::Broken {
                 layer: input.layer,
                 path: path.clone(),
-                line: leaf.and_then(|l| l.line),
-                col: leaf.and_then(|l| l.col),
+                line,
+                col,
                 key: Some(key.clone()),
                 reason: reason.clone(),
             },
@@ -123,7 +133,16 @@ impl Ctx<'_> {
                     reason,
                 });
         }
-        self.excluded.insert((index, key.clone()));
+        let mut excluded_any = false;
+        for l in &input.leaves {
+            if &l.key == key || l.key.starts_with(key) {
+                self.excluded.insert((index, l.key.clone()));
+                excluded_any = true;
+            }
+        }
+        if !excluded_any {
+            self.excluded.insert((index, key.clone()));
+        }
         Ok(())
     }
 }
@@ -176,15 +195,33 @@ pub(crate) fn resolve(
                         let reason = error.kind.to_string();
                         for (input, key) in blamed {
                             let kind = Kind::Invalid(error.clone());
-                            ctx.refuse(input, &key, reason.clone(), kind)?;
+                            ctx.refuse(input, &key, reason.clone(), kind, None)?;
                         }
                     }
                     refused_any = true;
                     break;
                 }
                 Err(LoadError::Deserialize(message)) => {
-                    for (input, key, reason) in culprits(info, &merged, &message)? {
-                        ctx.refuse(input, &key, reason.clone(), Kind::Deserialize(reason))?;
+                    if let Some((input, key, reason, pos)) =
+                        relocate_via_file_view(info, ctx.inputs, &ctx.excluded, &merged)
+                    {
+                        ctx.refuse(
+                            input,
+                            &key,
+                            reason.clone(),
+                            Kind::Deserialize(reason),
+                            Some(pos),
+                        )?;
+                    } else {
+                        for (input, key, reason) in culprits(info, &merged, &message)? {
+                            ctx.refuse(
+                                input,
+                                &key,
+                                reason.clone(),
+                                Kind::Deserialize(reason),
+                                None,
+                            )?;
+                        }
                     }
                     refused_any = true;
                     break;
@@ -228,6 +265,69 @@ fn invalid_culprits(merged: &Merged, key: &KeyPath) -> Vec<(usize, KeyPath)> {
         .filter(|(input, _)| *input == top)
         .map(|(input, leaf)| (input, leaf.clone()))
         .collect()
+}
+
+/// Locate a deserialisation error using `Section::FileView` over each contributing file layer
+/// (highest layer first, CORE-003 section 1 step 4).
+///
+/// Only runs on file layers that have not yet had any keys excluded in `info.namespace` so
+/// subsequent bad keys in a partially-excluded file fall through to `culprits()`.
+#[expect(
+    clippy::type_complexity,
+    reason = "internal tuple carrying layer index, key, reason and optional line/col"
+)]
+fn relocate_via_file_view(
+    info: &SectionInfo,
+    inputs: &[LayerInput],
+    excluded: &BTreeSet<(usize, KeyPath)>,
+    merged: &Merged,
+) -> Option<(usize, KeyPath, String, (Option<u32>, Option<u32>))> {
+    let mut contributing: Vec<usize> = merged
+        .provenance
+        .iter()
+        .filter(|(k, _)| relative_to(k, info.namespace).is_some())
+        .filter_map(|(_, provs)| provs.last().map(|p| p.input))
+        .filter(|&idx| idx > 0)
+        .collect();
+    contributing.sort_unstable();
+    contributing.dedup();
+    for index in contributing.into_iter().rev() {
+        let input = inputs.get(index)?;
+        let Some(raw) = &input.raw else {
+            continue;
+        };
+        let has_excluded = excluded
+            .iter()
+            .any(|(i, k)| *i == index && relative_to(k, info.namespace).is_some());
+        if has_excluded {
+            continue;
+        }
+        let Ok(doc) = toml_edit::Document::parse(raw.clone()) else {
+            continue;
+        };
+        if let Some(located) = (info.relocate)(doc) {
+            let key = located
+                .key
+                .unwrap_or_else(|| KeyPath::from_segments(info.namespace.split('.')));
+            // Make sure excluding `key` will exclude at least one currently active leaf in this
+            // input; otherwise fall back to `culprits()` so the resolution loop always progresses.
+            let will_exclude = input.leaves.iter().any(|l| {
+                !excluded.contains(&(index, l.key.clone()))
+                    && (l.key == key || l.key.starts_with(&key))
+            });
+            if will_exclude {
+                tracing::debug!(
+                    layer = %input.layer,
+                    key = %key,
+                    line = ?located.line,
+                    col = ?located.col,
+                    "config.relocate_error"
+                );
+                return Some((index, key, located.message, (located.line, located.col)));
+            }
+        }
+    }
+    None
 }
 
 /// The winning non-default values of `info`'s namespace that fail to load on top of the
@@ -301,6 +401,7 @@ fn check_unknown(registry: &Registry, ctx: &mut Ctx<'_>, strict: bool) -> Result
                     &leaf.key,
                     "unknown key (config.strict)".to_owned(),
                     Kind::Unknown,
+                    None,
                 )?;
                 continue;
             }

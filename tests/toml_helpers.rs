@@ -130,10 +130,10 @@ fn line_col_handles_lf_crlf_and_utf8() {
 #[test]
 fn key_path_at_walks_nested_dotted_inline_and_array_of_tables() {
     let raw = r#"
+dotted.x.y = "hello"
+
 [a.b]
 c = 10
-
-dotted.x.y = "hello"
 
 [inline_host]
 pair = { left = 1, right = { deep = true } }

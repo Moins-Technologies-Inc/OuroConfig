@@ -3,7 +3,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use toml_edit::{Array, InlineTable, Item, Table, TableLike, Value};
 
@@ -208,6 +208,27 @@ impl<K: KeyEnum, T: Serialize> Serialize for EnumMap<K, T> {
 
 impl<'de, K: KeyEnum, T: Deserialize<'de>> Deserialize<'de> for EnumMap<K, T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EnumKeySeed<K>(PhantomData<K>);
+
+        impl<'de, K: KeyEnum> DeserializeSeed<'de> for EnumKeySeed<K> {
+            type Value = K;
+
+            fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<K, D::Error> {
+                let raw_key = String::deserialize(deserializer)?;
+                K::ALL
+                    .iter()
+                    .copied()
+                    .find(|k| k.name() == raw_key)
+                    .ok_or_else(|| {
+                        let expected: Vec<&str> = K::ALL.iter().map(|k| k.name()).collect();
+                        de::Error::custom(format!(
+                            "unknown variant `{raw_key}`, expected one of {}",
+                            expected.join(", ")
+                        ))
+                    })
+            }
+        }
+
         struct EnumMapVisitor<K, T>(PhantomData<(K, T)>);
 
         impl<'de, K: KeyEnum, T: Deserialize<'de>> Visitor<'de> for EnumMapVisitor<K, T> {
@@ -219,14 +240,7 @@ impl<'de, K: KeyEnum, T: Deserialize<'de>> Deserialize<'de> for EnumMap<K, T> {
 
             fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
                 let mut out = EnumMap::new();
-                while let Some(raw_key) = access.next_key::<String>()? {
-                    let Some(&variant) = K::ALL.iter().find(|k| k.name() == raw_key) else {
-                        let expected: Vec<&str> = K::ALL.iter().map(|k| k.name()).collect();
-                        return Err(de::Error::custom(format!(
-                            "unknown variant `{raw_key}`, expected one of {}",
-                            expected.join(", ")
-                        )));
-                    };
+                while let Some(variant) = access.next_key_seed(EnumKeySeed::<K>(PhantomData))? {
                     if out.contains_key(variant) {
                         return Err(de::Error::duplicate_field(variant.name()));
                     }

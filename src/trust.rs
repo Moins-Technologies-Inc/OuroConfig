@@ -239,6 +239,7 @@ fn load<F: FsOps>(
         source: Source::File(path),
         leaves,
         file: None,
+        raw: std::str::from_utf8(&bytes).ok().map(str::to_owned),
     }))
 }
 

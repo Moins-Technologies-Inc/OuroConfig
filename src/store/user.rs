@@ -196,6 +196,7 @@ fn read_first<const N: usize>(
             source: Source::File(candidate.path.clone()),
             leaves,
             file: Some(index),
+            raw: std::str::from_utf8(&file.bytes).ok().map(str::to_owned),
         }),
         Err(error) => {
             // The parser message can quote the file's text: logged by position only (B-m8).
