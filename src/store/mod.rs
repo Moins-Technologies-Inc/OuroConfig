@@ -21,7 +21,7 @@ use crate::secret::{
 };
 use crate::section::{AppName, Erased, Registry, Section};
 use crate::trust::SystemRoot;
-use layers::{LayerFile, defaults_input, display_item};
+use layers::{LayerFile, defaults_input};
 use merge::{Prov, item_at};
 
 pub use dirs::ConfigDirs;
@@ -153,6 +153,7 @@ pub struct Store {
     app: AppName,
     trust: Trust,
     merged: toml_edit::Table,
+    defaults_table: toml_edit::Table,
     provenance: BTreeMap<KeyPath, Vec<Prov>>,
     rejected: BTreeMap<KeyPath, Vec<Rejected>>,
     sections: BTreeMap<&'static str, Erased>,
@@ -183,7 +184,9 @@ impl Store {
         registry: &Registry,
     ) -> Result<(Self, Vec<ConfigWarning>), ConfigError> {
         let mut warnings = Vec::new();
-        let mut inputs = vec![defaults_input(registry)?];
+        let defaults = defaults_input(registry)?;
+        let defaults_table = merge::merge(std::slice::from_ref(&defaults), &BTreeSet::new()).table;
+        let mut inputs = vec![defaults];
         let (mut files, strict) = match &opts.mode {
             Mode::User(dirs) => {
                 let found = user::collect(dirs, &mut warnings);
@@ -225,6 +228,7 @@ impl Store {
             app: opts.app,
             trust,
             merged: resolved.merged.table,
+            defaults_table,
             provenance: resolved.merged.provenance,
             rejected: resolved.rejected,
             sections: resolved.sections,
@@ -325,26 +329,22 @@ impl Store {
     /// assert_eq!(store.list(Some(&prefix), true).count(), 0);
     /// # Ok::<(), ouro_config::ConfigError>(())
     /// ```
-    pub fn list<'a>(
+    pub fn list<'a, 'p>(
         &'a self,
-        prefix: Option<&'a KeyPath>,
+        prefix: Option<&'p KeyPath>,
         changed_only: bool,
-    ) -> impl Iterator<Item = Entry<'a>> + 'a {
+    ) -> impl Iterator<Item = Entry<'a>> + use<'a, 'p> {
         self.metas
             .iter()
             .filter(move |(key, _)| prefix.is_none_or(|p| key.starts_with(p)))
             .filter_map(move |(key, meta)| {
-                let raw_value = item_at(&self.merged, key).map(display_item);
-                let default_value = self
-                    .provenance
-                    .get(key)
-                    .and_then(|provs| {
-                        provs
-                            .iter()
-                            .find(|p| p.contribution.layer == Layer::Defaults)
-                    })
-                    .map(|p| p.contribution.value.as_str());
-                let changed = raw_value.as_deref() != default_value;
+                let merged_item = item_at(&self.merged, key);
+                let default_item = item_at(&self.defaults_table, key);
+                let changed = match (merged_item, default_item) {
+                    (Some(m), Some(d)) => !crate::types::item_eq(m, d),
+                    (None, None) => false,
+                    _ => true,
+                };
                 if changed_only && !changed {
                     return None;
                 }
@@ -361,8 +361,8 @@ impl Store {
                             .max()
                     })
                     .unwrap_or(Layer::Defaults);
-                let value = item_at(&self.merged, key)
-                    .map(|item| redact_item_display(item, key, &self.metas, false));
+                let value =
+                    merged_item.map(|item| redact_item_display(item, key, &self.metas, false));
                 Some(Entry {
                     key: key.clone(),
                     value,

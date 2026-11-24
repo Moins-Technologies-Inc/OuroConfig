@@ -344,7 +344,7 @@ fn table_like_eq(a: &dyn TableLike, b: &dyn TableLike) -> bool {
 }
 
 /// Semantic equality on TOML items.
-fn item_eq(a: &Item, b: &Item) -> bool {
+pub(crate) fn item_eq(a: &Item, b: &Item) -> bool {
     if let (Some(ta), Some(tb)) = (a.as_table_like(), b.as_table_like()) {
         return table_like_eq(ta, tb);
     }
