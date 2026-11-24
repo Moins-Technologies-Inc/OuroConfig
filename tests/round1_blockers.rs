@@ -24,7 +24,11 @@ const SECRET_LOC: &str = "ouro/prod/db-master-key-xyz";
 const SECRET_INT_MARKER: &str = "987654321";
 
 fn reject_weak(v: &str) -> Result<(), FieldErrorKind> {
-    Err(FieldErrorKind::Custom(format!("weak {v}")))
+    if v.contains("weak") {
+        Err(FieldErrorKind::Custom(format!("weak {v}")))
+    } else {
+        Ok(())
+    }
 }
 
 fn mig_fail_sensitive(item: &mut toml_edit::Item) -> Result<(), MigrationError> {
@@ -229,7 +233,8 @@ fn b_f1_explain_parent_and_dotted_ancestor_redacts_all_secrets() {
 /// B-F2: direct `Section::validate()` must redact custom `check = ...` errors on `sensitive` keys.
 #[test]
 fn b_f2_direct_validate_redacts_check_error_on_sensitive_field() {
-    let v: BlockerVault = toml_edit::de::from_str(&format!("api_key = \"{SECRET_A}\"\n")).unwrap();
+    let v: BlockerVault =
+        toml_edit::de::from_str(&format!("api_key = \"weak-{SECRET_A}\"\n")).unwrap();
     let mut errs = Vec::new();
     v.validate(&mut errs);
     assert_eq!(errs.len(), 1, "{errs:?}");
