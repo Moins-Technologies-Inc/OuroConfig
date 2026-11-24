@@ -1,7 +1,7 @@
 //! Commit outcomes and stage durability (security review B-M2, B-m4, B-m5, B-m7).
 //!
-//! A failure after the rename is `FsError::CommittedUnverified` (the target holds the new
-//! bytes), never an error that looks like a failure before it; the committed fingerprint is
+//! A failure after the rename or unlink is `FsError::CommittedUnverified` (the change is on disk),
+//! never an error that looks like a failure before it; the committed fingerprint is
 //! taken from the descriptor that was read back. A `Tx` stage is durable when `stage`
 //! returns. Errors name the temp when the temp is the problem. Every file open sets
 //! `O_NOCTTY`.
@@ -19,11 +19,12 @@ use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
-use common::{RecFs, names, tmp};
+use common::{RecFs, chmod, my_gid, my_uid, names, precreate_lock_dir, tmp};
 use ouro_config::fs::{
-    Dir, Expect, FlockOperation, FsError, FsOp, FsOps, Gid, Mode, OFlags, OwnerSpec, RealFs,
-    RenameFlags, ResolveFlags, StageTag, Stat, TxId, Uid, WriteOpts, atomic_replace,
+    Dir, Expect, FlockOperation, FsError, FsOp, FsOps, Gid, LockDir, Mode, OFlags, OwnerSpec,
+    RealFs, RenameFlags, ResolveFlags, Root, StageTag, Stat, TxId, Uid, WriteOpts, atomic_replace,
     discard_staged, fingerprint, remove, stage,
 };
 
@@ -667,4 +668,84 @@ fn committed_unverified_display_states_change_and_durability_status() {
         durable_msg.contains(&t2.path().join("t.conf").display().to_string()),
         "{durable_msg}"
     );
+}
+
+/// Review Track A F3: exercise post-unlink `CommittedUnverified` (and pre-unlink non-committed)
+/// through `Dir::open_trusted` + `LockDir::open` under `Root::fixture`, verifying root-relative
+/// `path` and `source.path()` as privileged CORE-009 callers receive them.
+#[test]
+fn trusted_remove_and_discard_staged_report_post_unlink_fsync_failure() {
+    let t = tmp();
+    std::fs::create_dir_all(t.path().join("etc/sub")).unwrap();
+    for d in ["", "etc", "etc/sub"] {
+        chmod(&t.path().join(d), 0o755);
+    }
+    precreate_lock_dir(t.path());
+    let uid = my_uid(t.path());
+    let gid = my_gid(t.path());
+    let root = Root::fixture(&RealFs, t.path()).unwrap();
+    let locks = LockDir::open(&RealFs, &root, Path::new("run/ouro/fs-locks"), uid).unwrap();
+    let dir = Dir::open_trusted(&RealFs, &root, Path::new("etc/sub"), &locks).unwrap();
+
+    // 1. Pre-unlink failure through open_trusted: not committed, target kept.
+    let target_disk = t.path().join("etc/sub/t.conf");
+    std::fs::write(&target_disk, "old\n").unwrap();
+    let fs_pre = RecFs::default();
+    *fs_pre.fail_op.borrow_mut() = Some(("unlinkat", 5));
+    let err = remove(&fs_pre, &dir, c"t.conf", &Expect::Any).unwrap_err();
+    assert!(!err.is_committed(), "{err:?}");
+    assert!(target_disk.exists());
+
+    // 2. Post-unlink dir fsync failure in remove through open_trusted (root-relative paths).
+    let fs = RecFs::default();
+    fs.fail_dir_fsync.set(true);
+    let err = remove(&fs, &dir, c"t.conf", &Expect::Any).unwrap_err();
+    assert!(err.is_committed(), "{err:?}");
+    match &err {
+        FsError::CommittedUnverified {
+            path,
+            durable,
+            source,
+        } => {
+            assert_eq!(path, &PathBuf::from("etc/sub/t.conf"));
+            assert!(!durable);
+            assert_eq!(source.op(), Some(FsOp::FsyncDir), "{source:?}");
+            assert_eq!(source.path(), Some(Path::new("etc/sub")));
+        }
+        other => panic!("expected CommittedUnverified, got {other:?}"),
+    }
+    assert!(!target_disk.exists());
+
+    // 3. Post-unlink dir fsync failure in discard_staged through open_trusted.
+    let tx = TxId::new("tx3").unwrap();
+    let staged = stage(
+        &RealFs,
+        &dir,
+        c"t.conf",
+        b"staged\n",
+        &WriteOpts::default(),
+        StageTag::Tx(tx.clone()),
+    )
+    .unwrap();
+    let stage_name = staged.temp_name().to_str().unwrap().to_owned();
+    let stage_disk = t.path().join("etc/sub").join(&stage_name);
+    drop(staged);
+    let fs = RecFs::default();
+    fs.fail_dir_fsync.set(true);
+    let err = discard_staged(&fs, &dir, &tx, c"t.conf", OwnerSpec::Exact { uid, gid }).unwrap_err();
+    assert!(err.is_committed(), "{err:?}");
+    match &err {
+        FsError::CommittedUnverified {
+            path,
+            durable,
+            source,
+        } => {
+            assert_eq!(path, &PathBuf::from("etc/sub").join(&stage_name));
+            assert!(!durable);
+            assert_eq!(source.op(), Some(FsOp::FsyncDir), "{source:?}");
+            assert_eq!(source.path(), Some(Path::new("etc/sub")));
+        }
+        other => panic!("expected CommittedUnverified, got {other:?}"),
+    }
+    assert!(!stage_disk.exists());
 }
