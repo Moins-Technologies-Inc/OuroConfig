@@ -75,6 +75,14 @@ name = "round2_sweep"
 required-features = ["store"]
 
 [[test]]
+name = "round2_survivors"
+required-features = ["store"]
+
+[[test]]
+name = "round2_majors_minors"
+required-features = ["store"]
+
+[[test]]
 name = "secret_redaction"
 required-features = ["store"]
 
