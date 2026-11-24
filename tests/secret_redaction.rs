@@ -137,9 +137,9 @@ fn secret_ref_validates_schemes_and_redacts_debug_display_and_logs() {
 }
 
 #[test]
-fn section_debug_redacts_sensitive_fields() {
+fn section_debug_and_direct_validate_redact_sensitive_fields() {
     let cfg: VaultSec = toml_edit::de::from_str(&format!(
-        "secret_ref = \"secret-service://{SECRET_REF_LOCATOR}\"\napi_key = \"{SECRET_A}\"\npin = 4321\nlabel = \"visible\"\n"
+        "secret_ref = \"secret-service://{SECRET_REF_LOCATOR}\"\napi_key = \"{SECRET_A}\"\npin = 77\nlabel = \"visible\"\n"
     ))
     .unwrap();
     let dbg = format!("{cfg:?}");
@@ -147,7 +147,19 @@ fn section_debug_redacts_sensitive_fields() {
     assert!(dbg.contains(REDACTED), "{dbg}");
     assert!(!dbg.contains(SECRET_A), "{dbg}");
     assert!(!dbg.contains(SECRET_REF_LOCATOR), "{dbg}");
-    assert!(!dbg.contains("4321"), "{dbg}");
+    assert!(!dbg.contains("77"), "{dbg}");
+
+    // Direct `Section::validate` must also redact sensitive `OutOfRange` values.
+    let mut errors = Vec::new();
+    use ouro_config::Section as _;
+    cfg.validate(&mut errors);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let rendered = errors[0].to_string();
+    assert!(rendered.contains(REDACTED), "{rendered}");
+    assert!(
+        !rendered.contains("77"),
+        "direct validate leaked pin: {rendered}"
+    );
 }
 
 #[test]

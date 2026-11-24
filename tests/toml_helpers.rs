@@ -200,13 +200,15 @@ fn file_view_relocates_nested_and_enum_map_errors_in_store() {
     );
     assert_eq!(err.line, Some(2));
 
-    // 2. Store (User trust) locates nested EnumMap unknown variant and keeps valid siblings.
+    // 2. Store (User trust) locates nested EnumMap unknown variant via `Section::FileView`
+    //    (one warning naming the table header on line 5, even with multiple child keys) and keeps
+    //    valid siblings.
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path();
     std::fs::create_dir_all(base.join("config/ouro")).unwrap();
     std::fs::write(
         base.join("config/ouro/config.toml"),
-        "[view]\ncount = 7\n[view.surfaces.bar]\nopacity = 80\n[view.surfaces.bogus]\nopacity = 50\n",
+        "[view]\ncount = 7\n[view.surfaces.bar]\nopacity = 80\n[view.surfaces.bogus]\nlook = \"glass\"\nopacity = 50\n",
     )
     .unwrap();
     let registry = Registry::builder().with::<ViewSection>().build().unwrap();
@@ -222,9 +224,11 @@ fn file_view_relocates_nested_and_enum_map_errors_in_store() {
             layer, key, line, ..
         } => {
             assert_eq!(*layer, Layer::User);
-            let k = key.as_ref().map(ToString::to_string).unwrap_or_default();
-            assert!(k.starts_with("view.surfaces.bogus"), "{k}");
-            assert!(matches!(line, Some(5 | 6)), "{line:?}");
+            assert_eq!(
+                key.as_ref().map(ToString::to_string).as_deref(),
+                Some("view.surfaces.bogus")
+            );
+            assert_eq!(*line, Some(5));
         }
         other => panic!("{other:?}"),
     }
