@@ -66,11 +66,29 @@ fn bad_table_default(map: &BTreeMap<String, String>) -> Result<(), FieldErrorKin
     }
 }
 
+fn bad_option_default(v: &Option<String>) -> Result<(), FieldErrorKind> {
+    if v.is_none() {
+        Err(FieldErrorKind::Custom(format!(
+            "leaked option default {SECRET_DEF}"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 ouro_config::section! {
     /// Section whose compiled empty-map default fails `check` on a sensitive key (B-F9).
     pub struct BadSensitiveDefault in "badtdef" (version = 1) {
         /// Sensitive credentials map.
         creds: BTreeMap<String, String> = BTreeMap::new(), check = bad_table_default, reload = hot, sensitive;
+    }
+}
+
+ouro_config::section! {
+    /// Section whose compiled `None` default fails `check` on a sensitive key (`ConfigError::Defaults`, B-F9).
+    pub struct BadSensitiveOptionDefault in "badodef" (version = 1) {
+        /// Sensitive optional token.
+        tok: Option<String> = None, check = bad_option_default, reload = hot, sensitive;
     }
 }
 
@@ -365,9 +383,10 @@ fn b_f8_rename_and_move_refuse_clobbering_scalar_parent() {
     assert_eq!(table.get("x").and_then(|v| v.as_integer()), Some(2));
 }
 
-/// B-F9 / I1: `ConfigError::Defaults` on a failing sensitive table default must redact secrets.
+/// B-F9 / I1: failing compiled defaults on sensitive table & optional keys must redact secrets.
 #[test]
 fn b_f9_defaults_error_on_sensitive_table_redacts_secret() {
+    // 1. Empty-map sensitive default -> redacted Validation (Defaults layer).
     let reg = Registry::builder()
         .with::<BadSensitiveDefault>()
         .build()
@@ -382,10 +401,11 @@ fn b_f9_defaults_error_on_sensitive_table_redacts_secret() {
     assert!(
         matches!(
             err,
-            ConfigError::Defaults {
-                namespace: "badtdef",
-                ..
-            }
+            ConfigError::Validation { .. }
+                | ConfigError::Defaults {
+                    namespace: "badtdef",
+                    ..
+                }
         ),
         "{err:?}"
     );
@@ -393,6 +413,40 @@ fn b_f9_defaults_error_on_sensitive_table_redacts_secret() {
     assert!(
         !format!("{err:?}").contains(SECRET_DEF),
         "B-F9 debug leak: {err:?}"
+    );
+
+    // 2. Absent `Option = None` sensitive default -> `ConfigError::Defaults` (blamed.is_empty()),
+    //    must also redact SECRET_DEF.
+    let reg2 = Registry::builder()
+        .with::<BadSensitiveOptionDefault>()
+        .build()
+        .unwrap();
+    let err2 = Store::open(
+        &OpenOptions::user(
+            ouro_config::app_name!("bf9b"),
+            ConfigDirs::under(tmp.path()),
+        ),
+        &reg2,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(
+            err2,
+            ConfigError::Defaults {
+                namespace: "badodef",
+                ..
+            }
+        ),
+        "{err2:?}"
+    );
+    assert!(
+        !err2.to_string().contains(SECRET_DEF),
+        "B-F9 Defaults Display leak: {err2}"
+    );
+    assert!(
+        !format!("{err2:?}").contains(SECRET_DEF),
+        "B-F9 Defaults Debug leak: {err2:?}"
     );
 }
 

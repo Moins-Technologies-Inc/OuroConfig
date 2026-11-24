@@ -180,8 +180,13 @@ fn walk_indexed(
     for (name, item) in table.iter() {
         let key = prefix.child(name);
         if let Some(sub) = item.as_table_like() {
-            walk_indexed(sub, &key, index, out);
-            continue;
+            if !sub.is_empty() {
+                walk_indexed(sub, &key, index, out);
+                continue;
+            }
+            if item.as_table().is_some_and(toml_edit::Table::is_implicit) {
+                continue;
+            }
         }
         let key_start = table
             .get_key_value(name)

@@ -472,7 +472,7 @@ fn check_unknown(
         .collect();
     for (index, input) in ctx.inputs.iter().enumerate().skip(1) {
         for leaf in &input.leaves {
-            if is_known(registry, &leaf.key) {
+            if is_known(registry, &leaf.key, &leaf.item) {
                 continue;
             }
             let in_newer_namespace = read_only_namespaces
@@ -501,9 +501,19 @@ fn check_unknown(
     Ok(())
 }
 
-/// Whether `key` is a registered field or lies below one.
-fn is_known(registry: &Registry, key: &KeyPath) -> bool {
+/// Whether `key` is a registered field, lies below one, or is an empty table header for a
+/// registered namespace (or its dotted ancestor).
+fn is_known(registry: &Registry, key: &KeyPath, item: &toml_edit::Item) -> bool {
+    let is_empty_tbl = item
+        .as_table_like()
+        .is_some_and(toml_edit::TableLike::is_empty);
     registry.sections().iter().any(|section| {
+        if is_empty_tbl {
+            let ns = KeyPath::from_segments(section.namespace.split('.'));
+            if ns.starts_with(key) {
+                return true;
+            }
+        }
         relative_to(key, section.namespace)
             .and_then(|rel| rel.segments().first().cloned())
             .is_some_and(|field| (section.keys)().iter().any(|m| m.name == field))

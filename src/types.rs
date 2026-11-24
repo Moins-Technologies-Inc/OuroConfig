@@ -429,7 +429,7 @@ impl Serialize for SerValue<'_> {
             Value::Integer(i) => serializer.serialize_i64(*i.value()),
             Value::Float(f) => serializer.serialize_f64(*f.value()),
             Value::Boolean(b) => serializer.serialize_bool(*b.value()),
-            Value::Datetime(d) => serializer.serialize_str(&d.value().to_string()),
+            Value::Datetime(d) => d.value().serialize(serializer),
             Value::Array(arr) => {
                 let mut seq = serializer.serialize_seq(Some(arr.len()))?;
                 for elem in arr.iter() {
@@ -498,7 +498,25 @@ impl<'de> Deserialize<'de> for DeItem {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                const DATETIME_FIELD: &str = "$__toml_private_datetime";
                 let mut table = Table::new();
+                if let Some((first_k, first_v)) = map.next_entry::<String, DeItem>()? {
+                    if first_k == DATETIME_FIELD
+                        && let Some(raw_dt) = first_v.0.as_str()
+                    {
+                        if let Some((second_k, second_v)) = map.next_entry::<String, DeItem>()? {
+                            table.insert(&first_k, first_v.0);
+                            table.insert(&second_k, second_v.0);
+                        } else {
+                            let dt = raw_dt
+                                .parse::<toml_edit::Datetime>()
+                                .map_err(|_| de::Error::custom("invalid TOML datetime value"))?;
+                            return Ok(DeItem(Item::Value(Value::from(dt))));
+                        }
+                    } else {
+                        table.insert(&first_k, first_v.0);
+                    }
+                }
                 while let Some((k, v)) = map.next_entry::<String, DeItem>()? {
                     table.insert(&k, v.0);
                 }
