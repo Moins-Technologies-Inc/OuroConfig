@@ -531,13 +531,22 @@ fn kill_n29_failed_section_releases_claimed_target_for_later_section() {
         }
         migrations { 1 => 2: move("val", "dst29", "slot"); }
     }
+    ouro_config::section! {
+        /// Section C ALSO conflicts with blk29.taken after fa29 is dropped (catches Pass-2 early break).
+        pub struct FailC29 in "fc29" (version = 2) {
+            /// Flag.
+            ok: bool = true, reload = hot;
+        }
+        migrations { 1 => 2: move("clash", "blk29", "taken"); }
+    }
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join("config/ouro")).unwrap();
     std::fs::write(
         tmp.path().join("config/ouro/config.toml"),
         "[blk29]\ntaken = 7\n\
          [fa29]\nversion = 1\nclaim = \"from_a\"\ncollide = 99\n\
-         [pb29]\nversion = 1\nval = \"from_b\"\n",
+         [pb29]\nversion = 1\nval = \"from_b\"\n\
+         [fc29]\nversion = 1\nclash = 88\n",
     )
     .unwrap();
     let reg = Registry::builder()
@@ -545,6 +554,7 @@ fn kill_n29_failed_section_releases_claimed_target_for_later_section() {
         .with::<Dest29>()
         .with::<FailA29>()
         .with::<PassB29>()
+        .with::<FailC29>()
         .build()
         .unwrap();
     let (store, warns) = Store::open(
@@ -563,6 +573,14 @@ fn kill_n29_failed_section_releases_claimed_target_for_later_section() {
             ..
         }
     )));
+    assert!(warns.iter().any(|w| matches!(
+        w,
+        ConfigWarning::MigrationFailed {
+            namespace: "fc29",
+            error: MigrationError::Conflict { .. },
+            ..
+        }
+    )));
     assert!(!warns.iter().any(|w| matches!(
         w,
         ConfigWarning::MigrationFailed {
@@ -571,4 +589,5 @@ fn kill_n29_failed_section_releases_claimed_target_for_later_section() {
         }
     )));
     assert_eq!(store.get::<Dest29>().unwrap().slot(), "from_b");
+    assert_eq!(*store.get::<Blk29>().unwrap().taken(), 7);
 }

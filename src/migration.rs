@@ -649,3 +649,40 @@ fn insert_dotted(table: &mut Table, segs: &[&str], item: Item) {
     }
     cur.insert(last, item);
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "unit tests for apply_migrations_with_moves"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_migrations_with_moves_rejects_duplicate_target() {
+        let mut table = "version = 1\na = 1\nb = 2\n"
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap()
+            .into_table();
+        let ms = [Migration {
+            from: 1,
+            to: 2,
+            ops: &[
+                MigrationOp::Move {
+                    from: "a",
+                    to_namespace: "dst",
+                    to: "slot",
+                },
+                MigrationOp::Move {
+                    from: "b",
+                    to_namespace: "dst",
+                    to: "slot",
+                },
+            ],
+        }];
+        let err = apply_migrations_with_moves(&mut table, 1, 2, &ms)
+            .err()
+            .unwrap();
+        assert!(matches!(err, MigrationError::Conflict { .. }), "{err:?}");
+    }
+}

@@ -748,3 +748,49 @@ pub(crate) fn redact_migration_error(
         other => other,
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unit tests for registry_may_show_key")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_may_show_key_blocks_sensitive_namespace_and_allows_public_namespace() {
+        crate::section! {
+            /// Section with a sensitive field under a dotted namespace.
+            pub struct SensNs in "mod.sens" (version = 1) {
+                /// Secret token.
+                tok: String = String::new(), reload = hot, sensitive;
+            }
+        }
+        crate::section! {
+            /// Section with only non-sensitive fields.
+            pub struct PubNs in "pubns" (version = 1) {
+                /// Public label.
+                label: String = String::new(), reload = hot;
+            }
+        }
+        let reg = Registry::builder()
+            .with::<SensNs>()
+            .with::<PubNs>()
+            .build()
+            .unwrap();
+        let _ = (SensNs::default().tok(), PubNs::default().label());
+        assert!(!registry_may_show_key(
+            &reg,
+            &KeyPath::parse("mod.sens").unwrap()
+        ));
+        assert!(!registry_may_show_key(
+            &reg,
+            &KeyPath::parse("mod").unwrap()
+        ));
+        assert!(registry_may_show_key(
+            &reg,
+            &KeyPath::parse("pubns").unwrap()
+        ));
+        assert!(!registry_may_show_key(
+            &reg,
+            &KeyPath::parse("unknown").unwrap()
+        ));
+    }
+}
