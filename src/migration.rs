@@ -111,10 +111,17 @@ pub enum MigrationError {
         /// Requested target version.
         to: u32,
     },
-    /// A declared migration does not strictly advance the version (`from >= to`) or duplicates an
-    /// existing `(from, to)` edge.
+    /// A declared migration does not strictly advance the version (`from >= to`).
     #[error("invalid migration step {from} => {to}: target version must exceed source")]
     InvalidStep {
+        /// Source version.
+        from: u32,
+        /// Target version.
+        to: u32,
+    },
+    /// Two declared migrations share the same `(from, to)` edge (A2-F3).
+    #[error("duplicate migration step {from} => {to}")]
+    DuplicateStep {
         /// Source version.
         from: u32,
         /// Target version.
@@ -178,6 +185,10 @@ impl PartialEq for MigrationError {
         match (self, other) {
             (Self::NoPath { from: a1, to: a2 }, Self::NoPath { from: b1, to: b2 })
             | (Self::InvalidStep { from: a1, to: a2 }, Self::InvalidStep { from: b1, to: b2 })
+            | (
+                Self::DuplicateStep { from: a1, to: a2 },
+                Self::DuplicateStep { from: b1, to: b2 },
+            )
             | (Self::Downgrade { from: a1, to: a2 }, Self::Downgrade { from: b1, to: b2 }) => {
                 a1 == b1 && a2 == b2
             }
@@ -237,6 +248,7 @@ impl MigrationError {
         match self {
             Self::NoPath { .. } => "no_path",
             Self::InvalidStep { .. } => "invalid_step",
+            Self::DuplicateStep { .. } => "duplicate_step",
             Self::Downgrade { .. } => "downgrade",
             Self::Conflict { .. } => "conflict",
             Self::UnexpectedType { .. } => "unexpected_type",
@@ -286,10 +298,17 @@ pub fn apply_migrations(
     ms: &[Migration],
 ) -> Result<(), MigrationError> {
     let mut working = table.clone();
-    let moved = run_migrations(&mut working, from, to, ms, false)?;
-    debug_assert!(moved.is_empty());
+    let outcome = run_migrations(&mut working, from, to, ms, false)?;
+    debug_assert!(outcome.moved.is_empty());
     *table = working;
     Ok(())
+}
+
+/// Output of [`apply_migrations_with_moves`]: cross-namespace moves plus relative source keys
+/// explicitly removed, renamed, or moved by a step (for I9 conservation verification).
+pub(crate) struct MigrationOutcome {
+    pub(crate) moved: Vec<MovedItem>,
+    pub(crate) removed_or_relocated: Vec<crate::KeyPath>,
 }
 
 /// Like [`apply_migrations`], but captures [`MigrationOp::Move`] targets separately so the store
@@ -299,11 +318,11 @@ pub(crate) fn apply_migrations_with_moves(
     from: u32,
     to: u32,
     ms: &[Migration],
-) -> Result<Vec<MovedItem>, MigrationError> {
+) -> Result<MigrationOutcome, MigrationError> {
     let mut working = table.clone();
-    let moved = run_migrations(&mut working, from, to, ms, true)?;
+    let outcome = run_migrations(&mut working, from, to, ms, true)?;
     *table = working;
-    Ok(moved)
+    Ok(outcome)
 }
 
 /// Plan a valid migration chain from `from` to `to` via breadth-first search (shortest number of
@@ -311,8 +330,14 @@ pub(crate) fn apply_migrations_with_moves(
 fn plan_chain(from: u32, to: u32, ms: &[Migration]) -> Result<Vec<usize>, MigrationError> {
     let mut seen_edges = BTreeSet::new();
     for step in ms {
-        if step.from >= step.to || !seen_edges.insert((step.from, step.to)) {
+        if step.from >= step.to {
             return Err(MigrationError::InvalidStep {
+                from: step.from,
+                to: step.to,
+            });
+        }
+        if !seen_edges.insert((step.from, step.to)) {
+            return Err(MigrationError::DuplicateStep {
                 from: step.from,
                 to: step.to,
             });
@@ -370,15 +395,32 @@ fn run_migrations(
     to: u32,
     ms: &[Migration],
     collect_moves: bool,
-) -> Result<Vec<MovedItem>, MigrationError> {
+) -> Result<MigrationOutcome, MigrationError> {
     let chain = plan_chain(from, to, ms)?;
     if chain.is_empty() {
-        return Ok(Vec::new());
+        return Ok(MigrationOutcome {
+            moved: Vec::new(),
+            removed_or_relocated: Vec::new(),
+        });
     }
     let mut moved = Vec::new();
+    let mut removed_or_relocated = Vec::new();
     for idx in chain {
         if let Some(step) = ms.get(idx) {
             for op in step.ops {
+                match *op {
+                    MigrationOp::Remove { key } => {
+                        removed_or_relocated.push(crate::KeyPath::from_segments(
+                            key.split('.').map(str::to_owned),
+                        ));
+                    }
+                    MigrationOp::Rename { from: fk, .. } | MigrationOp::Move { from: fk, .. } => {
+                        removed_or_relocated.push(crate::KeyPath::from_segments(
+                            fk.split('.').map(str::to_owned),
+                        ));
+                    }
+                    MigrationOp::MapValue { .. } => {}
+                }
                 apply_op(working, *op, collect_moves, &mut moved)?;
             }
         }
@@ -387,7 +429,10 @@ fn run_migrations(
     if working.contains_key("version") {
         working.insert("version", Item::Value(Value::from(i64::from(to))));
     }
-    Ok(moved)
+    Ok(MigrationOutcome {
+        moved,
+        removed_or_relocated,
+    })
 }
 
 /// Shared conflict guard for invariant I3 (B-F8): returns `true` when `segs` already exists in

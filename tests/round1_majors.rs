@@ -685,6 +685,6 @@ fn b_f20_a_f8_bfs_migration_planner_and_duplicate_step_rejection() {
     ];
     assert!(matches!(
         apply_migrations(&mut table, 1, 2, &dup),
-        Err(MigrationError::InvalidStep { from: 1, to: 2 })
+        Err(MigrationError::DuplicateStep { from: 1, to: 2 })
     ));
 }

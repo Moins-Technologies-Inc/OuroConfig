@@ -201,6 +201,7 @@ pub(crate) fn resolve(
     files: &mut [LayerFile],
 ) -> Result<Resolved, ConfigError> {
     let mut read_only_namespaces = BTreeSet::new();
+    let mut newer_layer_namespaces = BTreeSet::new();
     let mut migrated = BTreeSet::new();
     let mut rejected = BTreeMap::new();
     prepare_versions(
@@ -211,6 +212,7 @@ pub(crate) fn resolve(
         files,
         &mut rejected,
         &mut read_only_namespaces,
+        &mut newer_layer_namespaces,
         &mut migrated,
     )?;
     let mut ctx = Ctx {
@@ -222,7 +224,7 @@ pub(crate) fn resolve(
         rejected,
         excluded: BTreeSet::new(),
     };
-    check_unknown(registry, &mut ctx, strict, &read_only_namespaces)?;
+    check_unknown(registry, &mut ctx, strict, &newer_layer_namespaces)?;
     loop {
         let merged = merge(ctx.inputs, &ctx.excluded);
         let mut sections = BTreeMap::new();
@@ -482,13 +484,14 @@ fn culprits(
 
 /// Warn about (or, with `config.strict`, refuse) keys no registered section declares.
 ///
-/// Keys inside a newer-than-binary namespace (`read_only_namespaces`) are exempt from
-/// `config.strict` refusal so known keys still load (CORE-003 acceptance 6, invariant I2).
+/// Keys inside a newer-than-binary namespace are exempt from `config.strict` refusal ONLY for
+/// the specific layer whose file carried `version > S::VERSION` (CORE-003 acceptance 6,
+/// invariant I2, B2-F8).
 fn check_unknown(
     registry: &Registry,
     ctx: &mut Ctx<'_>,
     strict: bool,
-    read_only_namespaces: &BTreeSet<&'static str>,
+    newer_layer_namespaces: &BTreeSet<(usize, &'static str)>,
 ) -> Result<(), ConfigError> {
     let all: Vec<String> = registry
         .sections()
@@ -504,9 +507,9 @@ fn check_unknown(
             if is_known(registry, &leaf.key, &leaf.item) {
                 continue;
             }
-            let in_newer_namespace = read_only_namespaces
+            let in_newer_namespace = newer_layer_namespaces
                 .iter()
-                .any(|ns| relative_to(&leaf.key, ns).is_some());
+                .any(|&(layer_idx, ns)| layer_idx == index && relative_to(&leaf.key, ns).is_some());
             if strict && !in_newer_namespace {
                 ctx.refuse(
                     index,

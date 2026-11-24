@@ -538,9 +538,14 @@ fn b2_f5_same_namespace_move_conflict_refuses_in_user_and_system_trust() {
         "{err:?}"
     );
     assert!(
-        err.source()
-            .and_then(|s| s.downcast_ref::<MigrationError>())
-            .is_some_and(|m| matches!(m, MigrationError::Conflict { .. })),
+        matches!(
+            &err,
+            ConfigError::Migration {
+                namespace: "selfmov",
+                source,
+                ..
+            } if matches!(source.as_ref(), MigrationError::Conflict { .. })
+        ) && err.source().is_some(),
         "{err:?}"
     );
 }
