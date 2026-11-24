@@ -25,6 +25,7 @@ use crate::migration::Migration;
 /// impl ouro_config::Section for Manual {
 ///     const NAMESPACE: &'static str = "manual";
 ///     const VERSION: u32 = 1;
+///     type FileView = ();
 ///     fn keys() -> &'static [ouro_config::KeyMeta] {
 ///         &[]
 ///     }
@@ -41,12 +42,34 @@ pub trait Section:
     const NAMESPACE: &'static str;
     /// Schema version of the namespace.
     const VERSION: u32;
+    /// Spanned per-layer view used to relocate deserialisation errors to exact keys and lines.
+    type FileView: DeserializeOwned;
     /// Metadata of every key, in declaration order.
     fn keys() -> &'static [KeyMeta];
     /// Push every rule violation (declared `range`, `check` functions) onto `errors`.
     fn validate(&self, errors: &mut Vec<FieldError>);
     /// Declarative schema migrations for this namespace.
     fn migrations() -> &'static [Migration];
+}
+
+/// Spanned per-layer file view of a [`Section`] (supports both single-segment and dotted
+/// namespaces while ignoring sibling namespaces).
+#[doc(hidden)]
+pub struct NamespaceFileView<S: Section>(std::marker::PhantomData<S>);
+
+impl<S: Section> std::fmt::Debug for NamespaceFileView<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("NamespaceFileView")
+            .field(&S::NAMESPACE)
+            .finish()
+    }
+}
+
+impl<'de, S: Section> serde::Deserialize<'de> for NamespaceFileView<S> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let _ = deserializer.deserialize_ignored_any(serde::de::IgnoredAny)?;
+        Ok(Self(std::marker::PhantomData))
+    }
 }
 
 /// A deserialised section, type-erased for the registry.

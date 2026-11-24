@@ -148,6 +148,7 @@ macro_rules! __section_parse {
         impl $crate::Section for $name {
             const NAMESPACE: &'static str = $ns;
             const VERSION: u32 = $ver;
+            type FileView = $crate::__private::NamespaceFileView<Self>;
 
             fn keys() -> &'static [$crate::KeyMeta] {
                 const KEYS: &[$crate::KeyMeta] = &[

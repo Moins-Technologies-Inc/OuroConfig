@@ -78,6 +78,8 @@ mod section;
 #[cfg(feature = "store")]
 mod store;
 #[cfg(feature = "store")]
+pub mod toml;
+#[cfg(feature = "store")]
 mod trust;
 #[cfg(feature = "store")]
 mod types;
@@ -109,7 +111,7 @@ pub mod __private {
     pub use toml_edit;
 
     pub use crate::section::{
-        SectionInfo, assert_key_meta_invariants, validate_registry_namespaces,
+        NamespaceFileView, SectionInfo, assert_key_meta_invariants, validate_registry_namespaces,
     };
 
     /// Seal of [`crate::Section`]: implemented by [`crate::section!`] only (R6).

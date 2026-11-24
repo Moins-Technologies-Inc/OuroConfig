@@ -67,6 +67,10 @@ name = "table_checks"
 required-features = ["store"]
 
 [[test]]
+name = "toml_helpers"
+required-features = ["store"]
+
+[[test]]
 name = "types"
 required-features = ["store"]
 
