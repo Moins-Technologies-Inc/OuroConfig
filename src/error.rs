@@ -248,6 +248,12 @@ pub enum ConfigError {
         /// Input.
         raw: String,
     },
+    /// A [`crate::SecretRef`] input is not a valid `secret-service://` or `bitwarden://` reference
+    /// (never quotes the rejected input, invariant I1).
+    #[error(
+        "invalid secret reference: expected a non-empty secret-service:// or bitwarden:// reference without whitespace or control characters"
+    )]
+    InvalidSecretRef,
     /// TOML syntax error (System trust; User trust reports [`ConfigWarning::Broken`]).
     #[error("{location}: {message}")]
     Parse {

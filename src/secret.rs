@@ -9,7 +9,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, Serializer};
 use toml_edit::{Item, TableLike, Value};
 
-use crate::error::FieldErrorKind;
+use crate::error::{ConfigError, FieldErrorKind};
 use crate::key::{KeyMeta, KeyPath};
 use crate::migration::MigrationError;
 use crate::section::Registry;
@@ -17,25 +17,15 @@ use crate::store::layers::display_item;
 use crate::store::merge::relative_to;
 
 /// Replacement string used wherever a `sensitive` key's value would otherwise be formatted.
-///
-/// ```
-/// assert_eq!(ouro_config::REDACTED, "<redacted>");
-/// ```
-pub const REDACTED: &str = "<redacted>";
+pub(crate) const REDACTED: &str = "<redacted>";
 
 /// Replacement string used for [`SecretRef`] locators in logs, `Debug`/`Display`, and
 /// defense-in-depth value redaction.
 pub(crate) const REF_REDACTED: &str = "<ref>";
 
 /// Vault back end referenced by a [`SecretRef`].
-///
-/// ```
-/// use ouro_config::SecretProvider;
-/// assert_ne!(SecretProvider::SecretService, SecretProvider::Bitwarden);
-/// assert_eq!(SecretProvider::SecretService.scheme(), "secret-service");
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SecretProvider {
+enum SecretProvider {
     /// Freedesktop Secret Service (`secret-service://<locator>`).
     SecretService,
     /// Bitwarden vault (`bitwarden://<locator>`).
@@ -44,8 +34,7 @@ pub enum SecretProvider {
 
 impl SecretProvider {
     /// URI scheme prefix (`"secret-service"` or `"bitwarden"`).
-    #[must_use]
-    pub const fn scheme(self) -> &'static str {
+    const fn scheme(self) -> &'static str {
         match self {
             Self::SecretService => "secret-service",
             Self::Bitwarden => "bitwarden",
@@ -53,33 +42,20 @@ impl SecretProvider {
     }
 }
 
-/// Error returned when parsing an invalid [`SecretRef`]; never quotes the rejected input.
-///
-/// ```
-/// use ouro_config::SecretRefError;
-/// let err = SecretRefError::InvalidReference;
-/// assert!(err.to_string().contains("secret-service://"));
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum SecretRefError {
-    /// Input is not a valid `secret-service://<locator>` or `bitwarden://<locator>` reference.
-    #[error(
-        "invalid secret reference: expected a non-empty secret-service:// or bitwarden:// reference without whitespace or control characters"
-    )]
-    InvalidReference,
-}
+/// Static error message for invalid [`SecretRef`] deserialisation (never quotes rejected input).
+const INVALID_SECRET_REF_MSG: &str = "invalid secret reference: expected a non-empty secret-service:// or bitwarden:// reference without whitespace or control characters";
 
 /// A validated reference to a secret stored in Secret Service or Bitwarden.
 ///
 /// Never holds a raw plaintext secret; [`fmt::Debug`] and [`fmt::Display`] always print `<ref>`.
 ///
 /// ```
-/// use ouro_config::{SecretProvider, SecretRef};
+/// use ouro_config::SecretRef;
 /// let r = SecretRef::parse("secret-service://ouro/demo/token")?;
-/// assert_eq!(r.provider(), SecretProvider::SecretService);
+/// assert_eq!(r.scheme(), "secret-service");
 /// assert_eq!(format!("{r}"), "<ref>");
 /// assert_eq!(format!("{r:?}"), "<ref>");
-/// # Ok::<(), ouro_config::SecretRefError>(())
+/// # Ok::<(), ouro_config::ConfigError>(())
 /// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SecretRef {
@@ -99,19 +75,19 @@ impl SecretRef {
     ///
     /// # Errors
     ///
-    /// Returns [`SecretRefError::InvalidReference`] when `raw` does not start with
+    /// Returns [`ConfigError::InvalidSecretRef`] when `raw` does not start with
     /// `secret-service://` or `bitwarden://`, has an empty locator, or contains whitespace or
     /// control characters.
-    pub fn parse(raw: &str) -> Result<Self, SecretRefError> {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
         let (provider, locator) = if let Some(rest) = raw.strip_prefix("secret-service://") {
             (SecretProvider::SecretService, rest)
         } else if let Some(rest) = raw.strip_prefix("bitwarden://") {
             (SecretProvider::Bitwarden, rest)
         } else {
-            return Err(SecretRefError::InvalidReference);
+            return Err(ConfigError::InvalidSecretRef);
         };
         if !valid_locator(locator) {
-            return Err(SecretRefError::InvalidReference);
+            return Err(ConfigError::InvalidSecretRef);
         }
         Ok(Self {
             provider,
@@ -123,12 +99,12 @@ impl SecretRef {
     ///
     /// # Errors
     ///
-    /// Returns [`SecretRefError::InvalidReference`] when `locator` is empty or contains
+    /// Returns [`ConfigError::InvalidSecretRef`] when `locator` is empty or contains
     /// whitespace or control characters.
-    pub fn secret_service(locator: impl Into<String>) -> Result<Self, SecretRefError> {
+    pub fn secret_service(locator: impl Into<String>) -> Result<Self, ConfigError> {
         let locator = locator.into();
         if !valid_locator(&locator) {
-            return Err(SecretRefError::InvalidReference);
+            return Err(ConfigError::InvalidSecretRef);
         }
         Ok(Self {
             provider: SecretProvider::SecretService,
@@ -140,12 +116,12 @@ impl SecretRef {
     ///
     /// # Errors
     ///
-    /// Returns [`SecretRefError::InvalidReference`] when `locator` is empty or contains
+    /// Returns [`ConfigError::InvalidSecretRef`] when `locator` is empty or contains
     /// whitespace or control characters.
-    pub fn bitwarden(locator: impl Into<String>) -> Result<Self, SecretRefError> {
+    pub fn bitwarden(locator: impl Into<String>) -> Result<Self, ConfigError> {
         let locator = locator.into();
         if !valid_locator(&locator) {
-            return Err(SecretRefError::InvalidReference);
+            return Err(ConfigError::InvalidSecretRef);
         }
         Ok(Self {
             provider: SecretProvider::Bitwarden,
@@ -153,10 +129,10 @@ impl SecretRef {
         })
     }
 
-    /// Vault back end.
+    /// URI scheme prefix (`"secret-service"` or `"bitwarden"`).
     #[must_use]
-    pub const fn provider(&self) -> SecretProvider {
-        self.provider
+    pub const fn scheme(&self) -> &'static str {
+        self.provider.scheme()
     }
 
     /// Provider-relative locator path (explicit accessor for vault lookup only).
@@ -202,44 +178,40 @@ impl<'de> Deserialize<'de> for SecretRef {
                 SecretRef::parse(v).map_err(|e| E::custom(e.to_string()))
             }
             fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
-                Err(E::custom(SecretRefError::InvalidReference.to_string()))
+                Err(E::custom(INVALID_SECRET_REF_MSG))
             }
             fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
-                Err(E::custom(SecretRefError::InvalidReference.to_string()))
+                Err(E::custom(INVALID_SECRET_REF_MSG))
             }
             fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
-                Err(E::custom(SecretRefError::InvalidReference.to_string()))
+                Err(E::custom(INVALID_SECRET_REF_MSG))
             }
             fn visit_i128<E: de::Error>(self, _v: i128) -> Result<Self::Value, E> {
-                Err(E::custom(SecretRefError::InvalidReference.to_string()))
+                Err(E::custom(INVALID_SECRET_REF_MSG))
             }
             fn visit_u128<E: de::Error>(self, _v: u128) -> Result<Self::Value, E> {
-                Err(E::custom(SecretRefError::InvalidReference.to_string()))
+                Err(E::custom(INVALID_SECRET_REF_MSG))
             }
             fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
-                Err(E::custom(SecretRefError::InvalidReference.to_string()))
+                Err(E::custom(INVALID_SECRET_REF_MSG))
             }
             fn visit_char<E: de::Error>(self, _v: char) -> Result<Self::Value, E> {
-                Err(E::custom(SecretRefError::InvalidReference.to_string()))
+                Err(E::custom(INVALID_SECRET_REF_MSG))
             }
             fn visit_bytes<E: de::Error>(self, _v: &[u8]) -> Result<Self::Value, E> {
-                Err(E::custom(SecretRefError::InvalidReference.to_string()))
+                Err(E::custom(INVALID_SECRET_REF_MSG))
             }
             fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Err(E::custom(SecretRefError::InvalidReference.to_string()))
+                Err(E::custom(INVALID_SECRET_REF_MSG))
             }
             fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Err(E::custom(SecretRefError::InvalidReference.to_string()))
+                Err(E::custom(INVALID_SECRET_REF_MSG))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, _seq: A) -> Result<Self::Value, A::Error> {
-                Err(de::Error::custom(
-                    SecretRefError::InvalidReference.to_string(),
-                ))
+                Err(de::Error::custom(INVALID_SECRET_REF_MSG))
             }
             fn visit_map<A: MapAccess<'de>>(self, _map: A) -> Result<Self::Value, A::Error> {
-                Err(de::Error::custom(
-                    SecretRefError::InvalidReference.to_string(),
-                ))
+                Err(de::Error::custom(INVALID_SECRET_REF_MSG))
             }
         }
         deserializer.deserialize_any(RefVisitor)

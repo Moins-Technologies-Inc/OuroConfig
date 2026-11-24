@@ -7,11 +7,11 @@
     reason = "test code"
 )]
 
-use ouro_config::__private::toml_edit::{DocumentMut, Item, Table, Value};
 use ouro_config::{
     ConfigDirs, ConfigError, ConfigWarning, Layer, Migration, MigrationError, MigrationOp,
-    OpenOptions, Registry, Store, SystemRoot, apply_migrations, fs::RealFs,
+    OpenOptions, Registry, Store, SystemRoot, WritableLayer, apply_migrations, fs::RealFs,
 };
+use toml_edit::{DocumentMut, Item, Table, Value};
 
 fn double_int(item: &mut Item) -> Result<(), MigrationError> {
     let Some(n) = item.as_integer() else {
@@ -218,7 +218,6 @@ fn store_migrates_old_version_in_memory_without_touching_disk() {
     assert_eq!(mig.name(), "migrated");
     assert_eq!(*mig.scale(), 42);
     assert_eq!(store.get::<DestSec>().unwrap().imported(), "moved_over");
-    assert!(!store.is_namespace_read_only("mig"));
     // File on disk must be byte-identical.
     assert_eq!(std::fs::read_to_string(&user_file).unwrap(), original);
 }
@@ -335,7 +334,13 @@ fn newer_than_binary_namespace_loads_known_keys_and_marks_read_only() {
     let mig = store.get::<MigSec>().unwrap();
     assert_eq!(mig.name(), "future_value");
     assert_eq!(*mig.scale(), 77);
-    assert!(store.is_namespace_read_only("mig"));
-    assert!(!store.is_namespace_read_only("dest"));
-    assert_eq!(store.read_only_namespaces().collect::<Vec<_>>(), ["mig"]);
+    // Proves read-only enforcement via the planned public API (`ConfigError::NewerVersion`).
+    assert!(matches!(
+        store.repair(WritableLayer::User, |_| true),
+        Err(ConfigError::NewerVersion {
+            namespace: "mig",
+            found: 9,
+            supported: 3
+        })
+    ));
 }

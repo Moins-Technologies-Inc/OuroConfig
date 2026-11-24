@@ -12,10 +12,9 @@ use std::fmt::Write as _;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::{Arc, Mutex};
 
-use ouro_config::__private::toml_edit;
 use ouro_config::{
-    ConfigDirs, ConfigError, ConfigWarning, FieldErrorKind, KeyPath, OpenOptions, REDACTED,
-    Registry, SecretProvider, SecretRef, Store, SystemRoot, fs::RealFs,
+    ConfigDirs, ConfigError, ConfigWarning, FieldErrorKind, KeyPath, OpenOptions, Registry,
+    SecretRef, Store, SystemRoot, fs::RealFs,
 };
 
 const SECRET_A: &str = "s3cr3t-alpha-998877";
@@ -78,7 +77,7 @@ impl tracing::Subscriber for Capture {
 #[test]
 fn secret_ref_validates_schemes_and_redacts_debug_display_and_logs() {
     let ss = SecretRef::parse(&format!("secret-service://{SECRET_REF_LOCATOR}")).unwrap();
-    assert_eq!(ss.provider(), SecretProvider::SecretService);
+    assert_eq!(ss.scheme(), "secret-service");
     assert_eq!(ss.locator(), SECRET_REF_LOCATOR);
     assert_eq!(
         ss.as_uri(),
@@ -86,7 +85,7 @@ fn secret_ref_validates_schemes_and_redacts_debug_display_and_logs() {
     );
 
     let bw = SecretRef::bitwarden("item-1234/password").unwrap();
-    assert_eq!(bw.provider(), SecretProvider::Bitwarden);
+    assert_eq!(bw.scheme(), "bitwarden");
     assert_eq!(bw.locator(), "item-1234/password");
     assert_eq!(bw.as_uri(), "bitwarden://item-1234/password");
 
@@ -128,7 +127,7 @@ fn secret_ref_validates_schemes_and_redacts_debug_display_and_logs() {
                 .unwrap_err();
         assert!(!de_err.message().contains(SECRET_A), "{}", de_err.message());
 
-        let doc = ouro_config::toml::Document::parse(toml_raw).unwrap();
+        let doc = toml_edit::Document::parse(toml_raw).unwrap();
         let loc_err =
             ouro_config::toml::from_document::<std::collections::BTreeMap<String, SecretRef>>(doc)
                 .unwrap_err();
@@ -144,7 +143,7 @@ fn section_debug_and_direct_validate_redact_sensitive_fields() {
     .unwrap();
     let dbg = format!("{cfg:?}");
     assert!(dbg.contains("visible"), "{dbg}");
-    assert!(dbg.contains(REDACTED), "{dbg}");
+    assert!(dbg.contains("<redacted>"), "{dbg}");
     assert!(!dbg.contains(SECRET_A), "{dbg}");
     assert!(!dbg.contains(SECRET_REF_LOCATOR), "{dbg}");
     assert!(!dbg.contains("77"), "{dbg}");
@@ -155,7 +154,7 @@ fn section_debug_and_direct_validate_redact_sensitive_fields() {
     cfg.validate(&mut errors);
     assert_eq!(errors.len(), 1, "{errors:?}");
     let rendered = errors[0].to_string();
-    assert!(rendered.contains(REDACTED), "{rendered}");
+    assert!(rendered.contains("<redacted>"), "{rendered}");
     assert!(
         !rendered.contains("77"),
         "direct validate leaked pin: {rendered}"
@@ -187,20 +186,22 @@ fn sensitive_values_are_redacted_in_explain_by_default_and_revealed_when_opted_i
     // Default `explain` redacts effective value, winner, shadowed, and Display.
     let key = KeyPath::parse("vault.api_key").unwrap();
     let why = store.explain(&key).unwrap();
-    assert_eq!(why.value.as_deref(), Some(REDACTED));
-    assert_eq!(why.winner.as_ref().unwrap().value, REDACTED);
-    assert!(why.shadowed.iter().all(|c| c.value == REDACTED));
+    assert_eq!(why.value.as_deref(), Some("<redacted>"));
+    assert_eq!(why.winner.as_ref().unwrap().value, "<redacted>");
+    assert!(why.shadowed.iter().all(|c| c.value == "<redacted>"));
     let rendered = why.to_string();
     assert!(!rendered.contains(SECRET_A), "{rendered}");
     assert!(!rendered.contains(SECRET_B), "{rendered}");
-    assert!(rendered.contains(REDACTED), "{rendered}");
+    assert!(rendered.contains("<redacted>"), "{rendered}");
 
-    // Opt-in reveal (`show_sensitive = true`) exposes the real values.
-    let revealed = store.explain_with(&key, true).unwrap();
-    assert!(revealed.value.as_deref().unwrap().contains(SECRET_A));
-    assert!(revealed.winner.as_ref().unwrap().value.contains(SECRET_A));
-    assert!(revealed.shadowed[0].value.contains(SECRET_B));
-    assert!(revealed.to_string().contains(SECRET_A));
+    // `Store::explain` on a `SecretRef` key also redacts the locator.
+    let ref_why = store
+        .explain(&KeyPath::parse("vault.secret_ref").unwrap())
+        .unwrap();
+    assert!(
+        !ref_why.to_string().contains(SECRET_REF_LOCATOR),
+        "{ref_why}"
+    );
 
     // Non-sensitive key is unaffected by default `explain`.
     let pub_why = store
@@ -258,15 +259,21 @@ fn sensitive_errors_are_redacted_in_user_warnings_logs_and_system_config_error_d
         assert!(!rendered.contains("77"), "{k}: {rendered}");
     }
 
-    // 2. System trust: `ConfigError::Display` must NEVER leak the secret for wrong type,
-    //    out of range, custom check, or raw SecretRef (closes Slice 1 B-m8).
+    // 2. System trust: `ConfigError::Display` and `Debug` must NEVER leak the secret for wrong
+    //    type, out of range, custom check, or raw SecretRef (closes Slice 1 B-m8, B-F21).
     let cases = [
-        format!("[vault]\nsecret_ref = \"{SECRET_A}\"\n"),
-        format!("[vault]\napi_key = \"{weak_secret}\"\n"),
-        "[vault]\npin = 77\n".to_owned(),
-        format!("[vault]\npin = \"{SECRET_A}\"\n"),
+        (
+            "vault.secret_ref",
+            format!("[vault]\nsecret_ref = \"{SECRET_A}\"\n"),
+        ),
+        (
+            "vault.api_key",
+            format!("[vault]\napi_key = \"{weak_secret}\"\n"),
+        ),
+        ("vault.pin", "[vault]\npin = 77\n".to_owned()),
+        ("vault.pin", format!("[vault]\npin = \"{SECRET_A}\"\n")),
     ];
-    for content in cases {
+    for (expected_key, content) in cases {
         let sys_tmp = tempfile::tempdir().unwrap();
         let root = sys_tmp.path();
         std::fs::create_dir_all(root.join("etc/ouro")).unwrap();
@@ -288,7 +295,21 @@ fn sensitive_errors_are_redacted_in_user_warnings_logs_and_system_config_error_d
         )
         .err()
         .unwrap();
+        match &err {
+            ConfigError::Validation { error, .. } => {
+                assert_eq!(error.key.to_string(), expected_key);
+            }
+            ConfigError::Deserialize { key, .. } => {
+                assert_eq!(key.to_string(), expected_key);
+            }
+            other => {
+                panic!(
+                    "expected ConfigError::Validation/Deserialize for {content:?}, got {other:?}"
+                )
+            }
+        }
         let display = err.to_string();
+        let debug = format!("{err:?}");
         assert!(
             !display.contains(SECRET_A),
             "ConfigError::Display leaked secret for {content:?}: {display}"
@@ -296,6 +317,14 @@ fn sensitive_errors_are_redacted_in_user_warnings_logs_and_system_config_error_d
         assert!(
             !display.contains("77"),
             "ConfigError::Display leaked pin for {content:?}: {display}"
+        );
+        assert!(
+            !debug.contains(SECRET_A),
+            "ConfigError::Debug leaked secret for {content:?}: {debug}"
+        );
+        assert!(
+            !debug.contains("77"),
+            "ConfigError::Debug leaked pin for {content:?}: {debug}"
         );
     }
 }

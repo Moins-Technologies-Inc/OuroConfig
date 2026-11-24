@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use ouro_config::{ConfigDirs, Entry, KeyPath, Layer, OpenOptions, REDACTED, Registry, Store};
+use ouro_config::{ConfigDirs, Entry, KeyPath, Layer, OpenOptions, Registry, Store};
 
 ouro_config::section! {
     /// Primary namespace for list tests.
@@ -120,7 +120,7 @@ fn list_changed_only_filters_unchanged_and_same_as_default_keys_and_redacts_sens
         .iter()
         .find(|e| e.key.to_string() == "alpha.token")
         .unwrap();
-    assert_eq!(token_entry.value.as_deref(), Some(REDACTED));
+    assert_eq!(token_entry.value.as_deref(), Some("<redacted>"));
     assert!(!format!("{token_entry:?}").contains(secret));
 
     let weights_entry = changed

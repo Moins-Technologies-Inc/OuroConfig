@@ -159,7 +159,19 @@ pub struct Store {
     sections: BTreeMap<&'static str, Erased>,
     metas: BTreeMap<KeyPath, KeyMeta>,
     files: Vec<LayerFile>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "retained for Slice 3 Store::apply write refusal")
+    )]
     read_only_namespaces: BTreeSet<&'static str>,
+}
+
+/// Whether `Store::explain_with` redacts or reveals `sensitive` values (OQ-2: internal until
+/// Slice 5 `ouro_config::cli` or owner decision on public exposure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SensitiveDisplay {
+    Redacted,
+    Revealed,
 }
 
 impl Store {
@@ -252,31 +264,22 @@ impl Store {
     /// Effective value of `key`, the winning layer with file and `line:col`, every shadowed
     /// value, refused values and the key's declaration. `sensitive` values and [`crate::SecretRef`]
     /// locators are redacted by default (including on ancestor tables).
-    pub fn explain(&self, key: &KeyPath) -> Result<Explanation, ConfigError> {
-        self.explain_with(key, false)
-    }
-
-    /// Like [`Store::explain`], with explicit opt-in control over whether `sensitive` values are
-    /// revealed (`show_sensitive = true`, used by `ouro config explain --show-sensitive`).
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError::UnknownKey`] if `key` is neither registered nor present in any layer.
-    ///
-    /// ```
-    /// use ouro_config::{ConfigDirs, KeyPath, OpenOptions, Registry, Store};
-    /// let dirs = ConfigDirs::under(std::path::Path::new("/nonexistent/ouro-doc"));
-    /// let registry = Registry::builder().build()?;
-    /// let (store, _) = Store::open(&OpenOptions::user(ouro_config::app_name!("doc"), dirs), &registry)?;
-    /// let why = store.explain_with(&KeyPath::parse("config.strict")?, true)?;
-    /// assert_eq!(why.value.as_deref(), Some("false"));
-    /// # Ok::<(), ouro_config::ConfigError>(())
-    /// ```
-    pub fn explain_with(
+    pub fn explain(&self, key: &KeyPath) -> Result<Explanation, ConfigError> {
+        self.explain_with(key, SensitiveDisplay::Redacted)
+    }
+
+    /// Like [`Store::explain`], with explicit opt-in control over whether `sensitive` values are
+    /// revealed (used by `ouro config explain --show-sensitive`).
+    pub(crate) fn explain_with(
         &self,
         key: &KeyPath,
-        show_sensitive: bool,
+        display: SensitiveDisplay,
     ) -> Result<Explanation, ConfigError> {
+        let show_sensitive = display == SensitiveDisplay::Revealed;
         let meta = self.metas.get(key).copied();
         let raw_item = item_at(&self.merged, key);
         let mut rejected = self.rejected.get(key).cloned().unwrap_or_default();
@@ -387,31 +390,14 @@ impl Store {
 
     /// Whether `namespace` is read-only because a layer declared a schema version newer than
     /// this binary (`version > S::VERSION`).
-    ///
-    /// ```
-    /// use ouro_config::{ConfigDirs, OpenOptions, Registry, Store};
-    /// let dirs = ConfigDirs::under(std::path::Path::new("/nonexistent/ouro-doc"));
-    /// let registry = Registry::builder().build()?;
-    /// let (store, _) = Store::open(&OpenOptions::user(ouro_config::app_name!("doc"), dirs), &registry)?;
-    /// assert!(!store.is_namespace_read_only("config"));
-    /// # Ok::<(), ouro_config::ConfigError>(())
-    /// ```
-    #[must_use]
-    pub fn is_namespace_read_only(&self, namespace: &str) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_namespace_read_only(&self, namespace: &str) -> bool {
         self.read_only_namespaces.contains(namespace)
     }
 
     /// Namespaces marked read-only because a layer declared a newer schema version.
-    ///
-    /// ```
-    /// use ouro_config::{ConfigDirs, OpenOptions, Registry, Store};
-    /// let dirs = ConfigDirs::under(std::path::Path::new("/nonexistent/ouro-doc"));
-    /// let registry = Registry::builder().build()?;
-    /// let (store, _) = Store::open(&OpenOptions::user(ouro_config::app_name!("doc"), dirs), &registry)?;
-    /// assert_eq!(store.read_only_namespaces().count(), 0);
-    /// # Ok::<(), ouro_config::ConfigError>(())
-    /// ```
-    pub fn read_only_namespaces(&self) -> impl Iterator<Item = &'static str> + '_ {
+    #[cfg(test)]
+    pub(crate) fn read_only_namespaces(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.read_only_namespaces.iter().copied()
     }
 
@@ -435,5 +421,100 @@ impl Store {
         confirm: impl FnOnce(&RepairPlan) -> bool,
     ) -> Result<RepairOutcome, ConfigError> {
         repair::repair(fs, self.trust, &self.files, layer, confirm)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "unit tests")]
+mod tests {
+    use super::{ConfigDirs, OpenOptions, SensitiveDisplay, Store};
+    use crate::{KeyPath, Registry};
+
+    crate::section! {
+        /// Unit-test section for internal `explain_with` reveal and `read_only_namespaces`.
+        struct InternalSec in "intsec" (version = 2) {
+            /// Sensitive token.
+            token: String = String::from("lit-def-tok"), reload = hot, sensitive;
+            /// Normal label.
+            label: String = String::from("ok"), reload = hot;
+        }
+    }
+
+    #[test]
+    fn explain_with_revealed_exposes_sensitive_value_winner_shadowed_and_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        std::fs::create_dir_all(base.join("config/ouro/presets")).unwrap();
+        std::fs::write(
+            base.join("config/ouro/presets/moinstech.toml"),
+            "[intsec]\ntoken = \"preset-secret-77\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("config/ouro/config.toml"),
+            "[intsec]\ntoken = \"user-secret-99\"\n",
+        )
+        .unwrap();
+        let reg = Registry::builder().with::<InternalSec>().build().unwrap();
+        let (store, _) = Store::open(
+            &OpenOptions::user(crate::app_name!("intexp"), ConfigDirs::under(base)),
+            &reg,
+        )
+        .unwrap();
+        let sec = store.get::<InternalSec>().unwrap();
+        assert_eq!(sec.token(), "user-secret-99");
+        assert_eq!(sec.label(), "ok");
+        let key = KeyPath::parse("intsec.token").unwrap();
+
+        let redacted = store
+            .explain_with(&key, SensitiveDisplay::Redacted)
+            .unwrap();
+        assert_eq!(redacted.value.as_deref(), Some("<redacted>"));
+        assert!(!redacted.to_string().contains("user-secret-99"));
+        assert!(!redacted.to_string().contains("preset-secret-77"));
+        assert!(!redacted.to_string().contains("lit-def-tok"));
+        assert!(!format!("{redacted:?}").contains("lit-def-tok"));
+
+        let revealed = store
+            .explain_with(&key, SensitiveDisplay::Revealed)
+            .unwrap();
+        assert!(
+            revealed
+                .value
+                .as_deref()
+                .unwrap()
+                .contains("user-secret-99")
+        );
+        assert!(
+            revealed
+                .winner
+                .as_ref()
+                .unwrap()
+                .value
+                .contains("user-secret-99")
+        );
+        assert!(revealed.shadowed[0].value.contains("preset-secret-77"));
+        assert!(revealed.to_string().contains("user-secret-99"));
+    }
+
+    #[test]
+    fn internal_read_only_namespaces_tracks_newer_schema_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        std::fs::create_dir_all(base.join("config/ouro")).unwrap();
+        std::fs::write(
+            base.join("config/ouro/config.toml"),
+            "[intsec]\nversion = 7\nlabel = \"future\"\n",
+        )
+        .unwrap();
+        let reg = Registry::builder().with::<InternalSec>().build().unwrap();
+        let (store, _) = Store::open(
+            &OpenOptions::user(crate::app_name!("intro"), ConfigDirs::under(base)),
+            &reg,
+        )
+        .unwrap();
+        assert!(store.is_namespace_read_only("intsec"));
+        assert!(!store.is_namespace_read_only("config"));
+        assert_eq!(store.read_only_namespaces().collect::<Vec<_>>(), ["intsec"]);
     }
 }

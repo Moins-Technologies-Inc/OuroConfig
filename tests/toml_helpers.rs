@@ -7,7 +7,6 @@
     reason = "test code"
 )]
 
-use ouro_config::__private::serde;
 use ouro_config::toml::{Located, TomlFileError, from_document, key_path_at, line_col, parse_file};
 use ouro_config::{
     ConfigDirs, ConfigError, ConfigWarning, EnumMap, KeyEnum, Layer, OpenOptions, Registry,
@@ -51,14 +50,12 @@ ouro_config::section! {
 }
 
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
-#[serde(crate = "ouro_config::__private::serde")]
 struct ManifestDoc {
     name: String,
     nested: NestedDoc,
 }
 
 #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
-#[serde(crate = "ouro_config::__private::serde")]
 struct NestedDoc {
     port: u16,
 }
@@ -144,7 +141,7 @@ name = "first"
 [[items]]
 name = "second"
 "#;
-    let doc = ouro_config::__private::toml_edit::Document::parse(raw.to_owned()).unwrap();
+    let doc = toml_edit::Document::parse(raw.to_owned()).unwrap();
 
     let span_of = |needle: &str| {
         let start = raw.find(needle).unwrap();
@@ -176,7 +173,7 @@ name = "second"
 #[test]
 fn from_document_returns_located_key_and_line_col() {
     let raw = "name = \"demo\"\n\n[nested]\nport = \"not_a_u16\"\n";
-    let doc = ouro_config::__private::toml_edit::Document::parse(raw.to_owned()).unwrap();
+    let doc = toml_edit::Document::parse(raw.to_owned()).unwrap();
     let err: Located = from_document::<ManifestDoc>(doc).unwrap_err();
     assert_eq!(
         err.key.as_ref().map(ToString::to_string).as_deref(),
@@ -192,7 +189,7 @@ fn from_document_returns_located_key_and_line_col() {
 fn file_view_relocates_nested_and_enum_map_errors_in_store() {
     // 1. Direct `Section::FileView` deserialisation locates nested field error.
     let raw = "[view.surfaces.panel]\nopacity = \"oops\"\n";
-    let doc = ouro_config::__private::toml_edit::Document::parse(raw.to_owned()).unwrap();
+    let doc = toml_edit::Document::parse(raw.to_owned()).unwrap();
     let err = from_document::<<ViewSection as Section>::FileView>(doc).unwrap_err();
     assert_eq!(
         err.key.as_ref().map(ToString::to_string).as_deref(),

@@ -7,7 +7,6 @@
     reason = "test code"
 )]
 
-use ouro_config::__private::toml_edit;
 use ouro_config::{
     ConfigDirs, MigrationError, MigrationOp, OpenOptions, Reload, Section, Store, UiHint,
 };

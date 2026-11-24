@@ -6,7 +6,6 @@
     reason = "test code"
 )]
 
-use ouro_config::__private::toml_edit;
 use ouro_config::{
     ConfigDirs, ConfigWarning, DynamicTable, EnumMap, KeyEnum, OpenOptions, Registry, Store,
 };

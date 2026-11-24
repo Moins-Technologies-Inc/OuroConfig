@@ -260,11 +260,11 @@ impl<'de, K: KeyEnum, T: Deserialize<'de>> Deserialize<'de> for EnumMap<K, T> {
 /// ```
 /// use ouro_config::DynamicTable;
 /// let mut table = DynamicTable::new();
-/// table.as_table_mut().insert("enabled", ouro_config::__private::toml_edit::value(true));
+/// table.as_table_mut().insert("enabled", toml_edit::value(true));
 /// assert_eq!(table.len(), 1);
 /// ```
 #[derive(Debug, Clone, Default)]
-pub struct DynamicTable(pub toml_edit::Table);
+pub struct DynamicTable(toml_edit::Table);
 
 impl DynamicTable {
     /// Create an empty dynamic table.

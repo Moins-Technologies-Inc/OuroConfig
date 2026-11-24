@@ -99,7 +99,7 @@ pub use key::{
 #[cfg(feature = "store")]
 pub use migration::{Migration, MigrationError, MigrationOp, apply_migrations};
 #[cfg(feature = "store")]
-pub use secret::{REDACTED, SecretProvider, SecretRef, SecretRefError};
+pub use secret::SecretRef;
 #[cfg(feature = "store")]
 pub use section::{AppName, Registry, RegistryBuilder, Section};
 #[cfg(feature = "store")]
@@ -117,9 +117,10 @@ pub mod __private {
     pub use toml_edit;
 
     pub use crate::secret::{
-        HasSecret, REDACTED, SecretProbe, SecretProbeFallback, SecretProbeKnown,
-        redact_field_error_kind,
+        HasSecret, SecretProbe, SecretProbeFallback, SecretProbeKnown, redact_field_error_kind,
     };
+    /// Redaction marker used inside `section!` macro expansions (not part of the public API).
+    pub const REDACTED: &str = crate::secret::REDACTED;
     pub use crate::section::{
         NamespaceFileView, SectionInfo, assert_key_meta_invariants, validate_registry_namespaces,
     };
