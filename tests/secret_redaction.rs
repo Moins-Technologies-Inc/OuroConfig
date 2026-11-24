@@ -126,8 +126,13 @@ fn secret_ref_validates_schemes_and_redacts_debug_display_and_logs() {
         let de_err =
             toml_edit::de::from_str::<std::collections::BTreeMap<String, SecretRef>>(&toml_raw)
                 .unwrap_err();
-        let de_msg = de_err.to_string();
-        assert!(!de_msg.contains(SECRET_A), "{de_msg}");
+        assert!(!de_err.message().contains(SECRET_A), "{}", de_err.message());
+
+        let doc = ouro_config::toml::Document::parse(toml_raw).unwrap();
+        let loc_err =
+            ouro_config::toml::from_document::<std::collections::BTreeMap<String, SecretRef>>(doc)
+                .unwrap_err();
+        assert!(!loc_err.to_string().contains(SECRET_A), "{loc_err}");
     }
 }
 

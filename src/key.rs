@@ -380,10 +380,25 @@ impl fmt::Display for Explanation {
             )?;
         }
         if let Some(meta) = &self.meta {
+            let redacted = meta.sensitive
+                && (self.value.as_deref() == Some(crate::REDACTED)
+                    || self
+                        .winner
+                        .as_ref()
+                        .is_some_and(|w| w.value == crate::REDACTED)
+                    || self
+                        .rejected
+                        .iter()
+                        .any(|r| r.contribution.value == crate::REDACTED));
+            let shown_default = if redacted {
+                crate::REDACTED
+            } else {
+                meta.default
+            };
             writeln!(
                 f,
                 "  type {}, default {}, reload {:?}",
-                meta.type_name, meta.default, meta.reload
+                meta.type_name, shown_default, meta.reload
             )?;
             if let Some(range) = meta.range {
                 writeln!(f, "  range {range}")?;

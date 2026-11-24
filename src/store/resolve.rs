@@ -47,12 +47,57 @@ impl Kind {
 
 /// Mutable state of one resolution.
 struct Ctx<'a> {
+    registry: &'a Registry,
     inputs: &'a [LayerInput],
     trust: Trust,
     warnings: &'a mut Vec<ConfigWarning>,
     files: &'a mut [LayerFile],
     rejected: BTreeMap<KeyPath, Vec<Rejected>>,
     excluded: BTreeSet<(usize, KeyPath)>,
+}
+
+/// Whether `key` is a `sensitive` registered key or lies beneath one.
+fn is_sensitive(registry: &Registry, key: &KeyPath) -> bool {
+    registry.sections().iter().any(|section| {
+        relative_to(key, section.namespace)
+            .and_then(|rel| rel.segments().first().cloned())
+            .is_some_and(|field| {
+                (section.keys)()
+                    .iter()
+                    .any(|m| m.name == field && m.sensitive)
+            })
+    })
+}
+
+/// Replace any value-quoting error text with a redacted description for `sensitive` keys
+/// (CORE-003 acceptance 9, closing review B-m8).
+fn redact_refusal(kind: Kind, reason: String) -> (Kind, String) {
+    match kind {
+        Kind::Unknown => (Kind::Unknown, reason),
+        Kind::Deserialize(_) => {
+            let msg = format!("invalid value for sensitive key ({})", crate::REDACTED);
+            (Kind::Deserialize(msg.clone()), msg)
+        }
+        Kind::Invalid(mut error) => {
+            let new_kind = match error.kind {
+                crate::error::FieldErrorKind::OutOfRange { expected, .. } => {
+                    crate::error::FieldErrorKind::OutOfRange {
+                        got: crate::REDACTED.to_owned(),
+                        expected,
+                    }
+                }
+                crate::error::FieldErrorKind::InvalidFormat { expected } => {
+                    crate::error::FieldErrorKind::InvalidFormat { expected }
+                }
+                crate::error::FieldErrorKind::Custom(_) => crate::error::FieldErrorKind::Custom(
+                    format!("validation failed for sensitive key ({})", crate::REDACTED),
+                ),
+            };
+            let msg = new_kind.to_string();
+            error.kind = new_kind;
+            (Kind::Invalid(error), msg)
+        }
+    }
 }
 
 impl Ctx<'_> {
@@ -66,6 +111,11 @@ impl Ctx<'_> {
         kind: Kind,
         override_pos: Option<(Option<u32>, Option<u32>)>,
     ) -> Result<(), ConfigError> {
+        let (kind, reason) = if is_sensitive(self.registry, key) {
+            redact_refusal(kind, reason)
+        } else {
+            (kind, reason)
+        };
         let input = self
             .inputs
             .get(index)
@@ -180,6 +230,7 @@ pub(crate) fn resolve(
         &mut migrated,
     )?;
     let mut ctx = Ctx {
+        registry,
         inputs,
         trust,
         warnings,

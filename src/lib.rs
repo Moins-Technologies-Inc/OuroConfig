@@ -72,6 +72,8 @@ mod key;
 #[cfg(feature = "store")]
 mod macros;
 #[cfg(feature = "store")]
+mod macros_extra;
+#[cfg(feature = "store")]
 mod migration;
 #[cfg(feature = "store")]
 mod secret;

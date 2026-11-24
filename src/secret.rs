@@ -13,6 +13,7 @@ pub const REDACTED: &str = "<redacted>";
 /// ```
 /// use ouro_config::SecretProvider;
 /// assert_ne!(SecretProvider::SecretService, SecretProvider::Bitwarden);
+/// assert_eq!(SecretProvider::SecretService.scheme(), "secret-service");
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SecretProvider {
@@ -53,10 +54,12 @@ pub enum SecretRefError {
 ///
 /// Never holds a raw plaintext secret; [`fmt::Debug`] and [`fmt::Display`] always print `<ref>`.
 ///
-/// ```no_run
-/// use ouro_config::SecretRef;
+/// ```
+/// use ouro_config::{SecretProvider, SecretRef};
 /// let r = SecretRef::parse("secret-service://ouro/demo/token")?;
+/// assert_eq!(r.provider(), SecretProvider::SecretService);
 /// assert_eq!(format!("{r}"), "<ref>");
+/// assert_eq!(format!("{r:?}"), "<ref>");
 /// # Ok::<(), ouro_config::SecretRefError>(())
 /// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -65,20 +68,54 @@ pub struct SecretRef {
     locator: String,
 }
 
+/// Whether `locator` is non-empty and free of whitespace or control characters.
+fn valid_locator(locator: &str) -> bool {
+    !locator.is_empty() && !locator.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 impl SecretRef {
     /// Parse a `secret-service://<locator>` or `bitwarden://<locator>` URI.
-    pub fn parse(_raw: &str) -> Result<Self, SecretRefError> {
-        Err(SecretRefError::InvalidReference)
+    ///
+    /// Raw plaintext secrets and unknown schemes are rejected without echoing the input.
+    pub fn parse(raw: &str) -> Result<Self, SecretRefError> {
+        let (provider, locator) = if let Some(rest) = raw.strip_prefix("secret-service://") {
+            (SecretProvider::SecretService, rest)
+        } else if let Some(rest) = raw.strip_prefix("bitwarden://") {
+            (SecretProvider::Bitwarden, rest)
+        } else {
+            return Err(SecretRefError::InvalidReference);
+        };
+        if !valid_locator(locator) {
+            return Err(SecretRefError::InvalidReference);
+        }
+        Ok(Self {
+            provider,
+            locator: locator.to_owned(),
+        })
     }
 
     /// Construct a Secret Service reference (`secret-service://<locator>`).
-    pub fn secret_service(_locator: impl Into<String>) -> Result<Self, SecretRefError> {
-        Err(SecretRefError::InvalidReference)
+    pub fn secret_service(locator: impl Into<String>) -> Result<Self, SecretRefError> {
+        let locator = locator.into();
+        if !valid_locator(&locator) {
+            return Err(SecretRefError::InvalidReference);
+        }
+        Ok(Self {
+            provider: SecretProvider::SecretService,
+            locator,
+        })
     }
 
     /// Construct a Bitwarden reference (`bitwarden://<locator>`).
-    pub fn bitwarden(_locator: impl Into<String>) -> Result<Self, SecretRefError> {
-        Err(SecretRefError::InvalidReference)
+    pub fn bitwarden(locator: impl Into<String>) -> Result<Self, SecretRefError> {
+        let locator = locator.into();
+        if !valid_locator(&locator) {
+            return Err(SecretRefError::InvalidReference);
+        }
+        Ok(Self {
+            provider: SecretProvider::Bitwarden,
+            locator,
+        })
     }
 
     /// Vault back end.
@@ -102,13 +139,13 @@ impl SecretRef {
 
 impl fmt::Debug for SecretRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.locator)
+        f.write_str("<ref>")
     }
 }
 
 impl fmt::Display for SecretRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.locator)
+        f.write_str("<ref>")
     }
 }
 

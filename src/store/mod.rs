@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::error::{ConfigError, ConfigWarning};
 use crate::fs::{FsOps, RealFs};
-use crate::key::{Entry, Explanation, KeyMeta, KeyPath, Rejected};
+use crate::key::{Entry, Explanation, KeyMeta, KeyPath, Layer, Rejected};
 use crate::section::{AppName, Erased, Registry, Section};
 use crate::trust::SystemRoot;
 use layers::{LayerFile, defaults_input, display_item};
@@ -241,6 +241,13 @@ impl Store {
             })
     }
 
+    /// Whether `key` is a `sensitive` registered key or lies beneath one.
+    fn is_sensitive(&self, key: &KeyPath) -> bool {
+        self.metas
+            .iter()
+            .any(|(k, m)| m.sensitive && (k == key || key.starts_with(k)))
+    }
+
     /// Effective value of `key`, the winning layer with file and `line:col`, every shadowed
     /// value, refused values and the key's declaration. `sensitive` values are redacted by
     /// default; pass `show_sensitive = true` via [`Store::explain_with`] to reveal them.
@@ -253,11 +260,11 @@ impl Store {
     pub fn explain_with(
         &self,
         key: &KeyPath,
-        _show_sensitive: bool,
+        show_sensitive: bool,
     ) -> Result<Explanation, ConfigError> {
         let meta = self.metas.get(key).copied();
-        let value = item_at(&self.merged, key).map(display_item);
-        let rejected = self.rejected.get(key).cloned().unwrap_or_default();
+        let mut value = item_at(&self.merged, key).map(display_item);
+        let mut rejected = self.rejected.get(key).cloned().unwrap_or_default();
         let mut history: Vec<_> = self
             .provenance
             .get(key)
@@ -266,8 +273,20 @@ impl Store {
         if meta.is_none() && value.is_none() && history.is_empty() && rejected.is_empty() {
             return Err(ConfigError::UnknownKey { key: key.clone() });
         }
-        let winner = history.pop();
+        let mut winner = history.pop();
         history.reverse();
+        if self.is_sensitive(key) && !show_sensitive {
+            value = value.map(|_| crate::REDACTED.to_owned());
+            if let Some(w) = &mut winner {
+                w.value = crate::REDACTED.to_owned();
+            }
+            for shadowed in &mut history {
+                shadowed.value = crate::REDACTED.to_owned();
+            }
+            for item in &mut rejected {
+                item.contribution.value = crate::REDACTED.to_owned();
+            }
+        }
         Ok(Explanation {
             key: key.clone(),
             value,
@@ -283,10 +302,53 @@ impl Store {
     /// Values of `sensitive` keys are redacted.
     pub fn list<'a>(
         &'a self,
-        _prefix: Option<&'a KeyPath>,
-        _changed_only: bool,
+        prefix: Option<&'a KeyPath>,
+        changed_only: bool,
     ) -> impl Iterator<Item = Entry<'a>> + 'a {
-        std::iter::empty()
+        self.metas
+            .iter()
+            .filter(move |(key, _)| prefix.is_none_or(|p| key.starts_with(p)))
+            .filter_map(move |(key, meta)| {
+                let raw_value = item_at(&self.merged, key).map(display_item);
+                let default_value = self
+                    .provenance
+                    .get(key)
+                    .and_then(|provs| {
+                        provs
+                            .iter()
+                            .find(|p| p.contribution.layer == Layer::Defaults)
+                    })
+                    .map(|p| p.contribution.value.as_str());
+                let changed = raw_value.as_deref() != default_value;
+                if changed_only && !changed {
+                    return None;
+                }
+                let layer = self
+                    .provenance
+                    .get(key)
+                    .and_then(|provs| provs.last())
+                    .map(|p| p.contribution.layer)
+                    .or_else(|| {
+                        self.provenance
+                            .iter()
+                            .filter(|(k, _)| k.starts_with(key))
+                            .filter_map(|(_, provs)| provs.last().map(|p| p.contribution.layer))
+                            .max()
+                    })
+                    .unwrap_or(Layer::Defaults);
+                let value = if meta.sensitive {
+                    raw_value.map(|_| crate::REDACTED.to_owned())
+                } else {
+                    raw_value
+                };
+                Some(Entry {
+                    key: key.clone(),
+                    value,
+                    layer,
+                    changed,
+                    meta: Some(meta),
+                })
+            })
     }
 
     /// Application name.
