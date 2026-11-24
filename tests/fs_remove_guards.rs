@@ -11,8 +11,8 @@ mod common;
 
 use common::tmp;
 use ouro_config::fs::{
-    Dir, Expect, FsError, FsOp, FsUnsafeRule, OwnerSpec, RealFs, TxId, WriteOpts, atomic_replace,
-    discard_staged, remove,
+    Dir, Expect, Fingerprint, FsError, FsOp, FsUnsafeRule, OwnerSpec, RealFs, TxId, WriteOpts,
+    atomic_replace, discard_staged, remove,
 };
 
 /// Review Track B Finding 2 (mutants R08, R09): `check_name` in `remove` and `discard_staged`
@@ -81,4 +81,49 @@ fn remove_and_discard_staged_refuse_invalid_names_and_lock_file() {
         "parent traversal unlinked escaped stage"
     );
     assert!(sub.join(".ouro.lock").exists(), "lock file was unlinked");
+}
+
+/// Review Track B Finding 3 (mutants R18, R19): `remove` on a missing entry returns `NotFound`
+/// under `Expect::Any` and `Conflict { actual: None, .. }` under `Expect::Fingerprint`, never
+/// `CommittedUnverified`.
+#[test]
+fn remove_of_missing_entry_with_expect_any_or_fingerprint_is_not_committed() {
+    let t = tmp();
+    let missing = t.path().join("missing.conf");
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+
+    let err = remove(&RealFs, &dir, c"missing.conf", &Expect::Any).unwrap_err();
+    assert!(!err.is_committed(), "{err:?}");
+    assert!(
+        matches!(
+            &err,
+            FsError::NotFound {
+                path,
+                op: FsOp::Unlink,
+            } if path == &missing
+        ),
+        "{err:?}"
+    );
+
+    let fp = Fingerprint {
+        dev: 1,
+        ino: 2,
+        size: 0,
+        mtime_ns: 0,
+        digest: [0; 32],
+    };
+    let err = remove(&RealFs, &dir, c"missing.conf", &Expect::Fingerprint(fp)).unwrap_err();
+    assert!(!err.is_committed(), "{err:?}");
+    assert!(
+        matches!(
+            &err,
+            FsError::Conflict {
+                path,
+                op: FsOp::Unlink,
+                actual: None,
+                ..
+            } if path == &missing
+        ),
+        "{err:?}"
+    );
 }
