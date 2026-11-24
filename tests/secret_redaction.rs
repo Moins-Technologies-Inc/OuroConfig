@@ -20,6 +20,7 @@ use ouro_config::{
 const SECRET_A: &str = "s3cr3t-alpha-998877";
 const SECRET_B: &str = "s3cr3t-beta-445566";
 const SECRET_REF_LOCATOR: &str = "ouro/homeassistant/prod-token-xyz";
+const SECRET_PIN: &str = "918273645";
 
 fn reject_weak(value: &str) -> Result<(), FieldErrorKind> {
     if value.contains("weak") {
@@ -39,7 +40,7 @@ ouro_config::section! {
         /// Sensitive string key (e.g. legacy token) with custom check.
         api_key: String = String::new(), check = reject_weak, reload = hot, sensitive;
         /// Sensitive numeric PIN with range constraint.
-        pin: u16 = 1000, range = 1000..=9999, reload = hot, sensitive;
+        pin: u32 = 1000, range = 1000..=9999, reload = hot, sensitive;
         /// Non-sensitive label beside sensitive keys.
         label: String = String::from("ok"), reload = hot;
     }
@@ -138,7 +139,7 @@ fn secret_ref_validates_schemes_and_redacts_debug_display_and_logs() {
 #[test]
 fn section_debug_and_direct_validate_redact_sensitive_fields() {
     let cfg: VaultSec = toml_edit::de::from_str(&format!(
-        "secret_ref = \"secret-service://{SECRET_REF_LOCATOR}\"\napi_key = \"{SECRET_A}\"\npin = 77\nlabel = \"visible\"\n"
+        "secret_ref = \"secret-service://{SECRET_REF_LOCATOR}\"\napi_key = \"{SECRET_A}\"\npin = {SECRET_PIN}\nlabel = \"visible\"\n"
     ))
     .unwrap();
     let dbg = format!("{cfg:?}");
@@ -146,7 +147,7 @@ fn section_debug_and_direct_validate_redact_sensitive_fields() {
     assert!(dbg.contains("<redacted>"), "{dbg}");
     assert!(!dbg.contains(SECRET_A), "{dbg}");
     assert!(!dbg.contains(SECRET_REF_LOCATOR), "{dbg}");
-    assert!(!dbg.contains("77"), "{dbg}");
+    assert!(!dbg.contains(SECRET_PIN), "{dbg}");
 
     // Direct `Section::validate` must also redact sensitive `OutOfRange` values.
     let mut errors = Vec::new();
@@ -156,7 +157,7 @@ fn section_debug_and_direct_validate_redact_sensitive_fields() {
     let rendered = errors[0].to_string();
     assert!(rendered.contains("<redacted>"), "{rendered}");
     assert!(
-        !rendered.contains("77"),
+        !rendered.contains(SECRET_PIN),
         "direct validate leaked pin: {rendered}"
     );
 }
@@ -220,7 +221,7 @@ fn sensitive_errors_are_redacted_in_user_warnings_logs_and_system_config_error_d
     std::fs::create_dir_all(base.join("config/ouro")).unwrap();
     std::fs::write(
         base.join("config/ouro/config.toml"),
-        format!("[vault]\nsecret_ref = \"{SECRET_A}\"\napi_key = \"{weak_secret}\"\npin = 77\n"),
+        format!("[vault]\nsecret_ref = \"{SECRET_A}\"\napi_key = \"{weak_secret}\"\npin = {SECRET_PIN}\n"),
     )
     .unwrap();
     let registry = Registry::builder().with::<VaultSec>().build().unwrap();
@@ -232,7 +233,7 @@ fn sensitive_errors_are_redacted_in_user_warnings_logs_and_system_config_error_d
         });
     let logs = captured.lock().unwrap().clone();
     assert!(!logs.contains(SECRET_A), "log leaked secret: {logs}");
-    assert!(!logs.contains("77"), "log leaked pin: {logs}");
+    assert!(!logs.contains(SECRET_PIN), "log leaked pin: {logs}");
 
     let broken: Vec<_> = warnings
         .iter()
@@ -246,7 +247,7 @@ fn sensitive_errors_are_redacted_in_user_warnings_logs_and_system_config_error_d
             "ConfigWarning::Broken leaked: {dbg}"
         );
         assert!(
-            !dbg.contains("77"),
+            !dbg.contains(SECRET_PIN),
             "ConfigWarning::Broken leaked pin: {dbg}"
         );
     }
@@ -256,7 +257,7 @@ fn sensitive_errors_are_redacted_in_user_warnings_logs_and_system_config_error_d
         let why = store.explain(&KeyPath::parse(k).unwrap()).unwrap();
         let rendered = why.to_string();
         assert!(!rendered.contains(SECRET_A), "{k}: {rendered}");
-        assert!(!rendered.contains("77"), "{k}: {rendered}");
+        assert!(!rendered.contains(SECRET_PIN), "{k}: {rendered}");
     }
 
     // 2. System trust: `ConfigError::Display` and `Debug` must NEVER leak the secret for wrong
@@ -270,7 +271,7 @@ fn sensitive_errors_are_redacted_in_user_warnings_logs_and_system_config_error_d
             "vault.api_key",
             format!("[vault]\napi_key = \"{weak_secret}\"\n"),
         ),
-        ("vault.pin", "[vault]\npin = 77\n".to_owned()),
+        ("vault.pin", format!("[vault]\npin = {SECRET_PIN}\n")),
         ("vault.pin", format!("[vault]\npin = \"{SECRET_A}\"\n")),
     ];
     for (expected_key, content) in cases {
@@ -315,7 +316,7 @@ fn sensitive_errors_are_redacted_in_user_warnings_logs_and_system_config_error_d
             "ConfigError::Display leaked secret for {content:?}: {display}"
         );
         assert!(
-            !display.contains("77"),
+            !display.contains(SECRET_PIN),
             "ConfigError::Display leaked pin for {content:?}: {display}"
         );
         assert!(
@@ -323,7 +324,7 @@ fn sensitive_errors_are_redacted_in_user_warnings_logs_and_system_config_error_d
             "ConfigError::Debug leaked secret for {content:?}: {debug}"
         );
         assert!(
-            !debug.contains("77"),
+            !debug.contains(SECRET_PIN),
             "ConfigError::Debug leaked pin for {content:?}: {debug}"
         );
     }
