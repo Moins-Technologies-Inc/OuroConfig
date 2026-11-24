@@ -1,6 +1,7 @@
 //! Deterministic merge of layer inputs with per-key provenance.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use toml_edit::{Item, Table, Value};
 
@@ -21,6 +22,27 @@ pub(crate) struct Merged {
     pub(crate) provenance: BTreeMap<KeyPath, Vec<Prov>>,
 }
 
+/// Remove every proper ancestor or proper descendant of `key` from `provenance` in
+/// O(depth * log N + removed * log N) time (invariant I4, B-F7).
+///
+/// Lexicographic `Ord` on `KeyPath` (`Vec<String>`) places every proper descendant of `key`
+/// contiguously right after `key` in the `BTreeMap`.
+fn remove_conflicting_provenance(provenance: &mut BTreeMap<KeyPath, Vec<Prov>>, key: &KeyPath) {
+    let segs = key.segments();
+    for len in 1..segs.len() {
+        let ancestor = KeyPath::from_segments(segs.iter().take(len).cloned());
+        provenance.remove(&ancestor);
+    }
+    let descendants: Vec<KeyPath> = provenance
+        .range((Bound::Excluded(key), Bound::Unbounded))
+        .take_while(|(k, _)| k.starts_with(key))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for desc in descendants {
+        provenance.remove(&desc);
+    }
+}
+
 /// Merge `inputs` from lowest to highest, skipping the `(input, key)` pairs in `excluded`.
 ///
 /// Tables merge key by key; scalars and arrays are replaced whole. A key replaced by a value of
@@ -33,9 +55,7 @@ pub(crate) fn merge(inputs: &[LayerInput], excluded: &BTreeSet<(usize, KeyPath)>
                 continue;
             }
             insert(&mut merged.table, &leaf.key, leaf.item.clone());
-            merged.provenance.retain(|k, _| {
-                k == &leaf.key || (!k.starts_with(&leaf.key) && !leaf.key.starts_with(k))
-            });
+            remove_conflicting_provenance(&mut merged.provenance, &leaf.key);
             merged
                 .provenance
                 .entry(leaf.key.clone())

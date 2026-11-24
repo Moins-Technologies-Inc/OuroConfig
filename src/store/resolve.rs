@@ -304,8 +304,8 @@ fn invalid_culprits(merged: &Merged, key: &KeyPath) -> Vec<(usize, KeyPath)> {
     }
     let below: Vec<(usize, &KeyPath)> = merged
         .provenance
-        .iter()
-        .filter(|(leaf, _)| leaf.starts_with(key))
+        .range(key..)
+        .take_while(|(leaf, _)| leaf.starts_with(key))
         .filter_map(|(leaf, provs)| provs.last().map(|p| (p.input, leaf)))
         .collect();
     let Some(top) = below.iter().map(|(input, _)| *input).max() else {
@@ -337,9 +337,11 @@ fn relocate_via_file_view(
     migrated: &BTreeSet<(usize, &'static str)>,
     merged: &Merged,
 ) -> Option<(usize, KeyPath, String, (Option<u32>, Option<u32>))> {
+    let ns_key = KeyPath::from_segments(info.namespace.split('.'));
     let mut contributing: Vec<usize> = merged
         .provenance
-        .iter()
+        .range(&ns_key..)
+        .take_while(|(k, _)| k.starts_with(&ns_key))
         .filter(|(k, _)| relative_to(k, info.namespace).is_some())
         .filter_map(|(_, provs)| provs.last().map(|p| p.input))
         .filter(|&idx| idx > 0)
@@ -397,8 +399,13 @@ fn culprits(
     message: &str,
 ) -> Result<Vec<(usize, KeyPath, String)>, ConfigError> {
     let defaults = (info.defaults)()?;
+    let ns_key = KeyPath::from_segments(info.namespace.split('.'));
     let mut candidates = Vec::new();
-    for (key, provs) in &merged.provenance {
+    for (key, provs) in merged
+        .provenance
+        .range(&ns_key..)
+        .take_while(|(k, _)| k.starts_with(&ns_key))
+    {
         let (Some(rel), Some(winner)) = (relative_to(key, info.namespace), provs.last()) else {
             continue;
         };

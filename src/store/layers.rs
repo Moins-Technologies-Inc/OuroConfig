@@ -125,6 +125,40 @@ pub(crate) fn parse_leaves(bytes: &[u8]) -> Result<Vec<Leaf>, SyntaxError> {
     Ok(leaves)
 }
 
+/// Precomputed newline byte offsets for O(log L) `(line, col)` lookups across a file (I4).
+struct LineIndex<'a> {
+    raw: &'a str,
+    newlines: Vec<usize>,
+}
+
+impl<'a> LineIndex<'a> {
+    fn new(raw: &'a str) -> Self {
+        let newlines = raw
+            .bytes()
+            .enumerate()
+            .filter_map(|(i, b)| (b == b'\n').then_some(i))
+            .collect();
+        Self { raw, newlines }
+    }
+
+    fn line_col(&self, byte: usize) -> (u32, u32) {
+        let clamped = self.raw.floor_char_boundary(byte.min(self.raw.len()));
+        let idx = self.newlines.partition_point(|&nl| nl < clamped);
+        let line_start = idx
+            .checked_sub(1)
+            .and_then(|i| self.newlines.get(i))
+            .map_or(0, |&nl| nl + 1);
+        let line_prefix = self.raw.get(line_start..clamped).unwrap_or_default();
+        let visual = line_prefix.strip_suffix('\r').unwrap_or(line_prefix);
+        let line = idx.saturating_add(1);
+        let col = visual.chars().count().saturating_add(1);
+        (
+            u32::try_from(line).unwrap_or(u32::MAX),
+            u32::try_from(col).unwrap_or(u32::MAX),
+        )
+    }
+}
+
 /// Collect the non-table leaves under `table` (inline tables are descended into).
 pub(crate) fn walk(
     table: &dyn TableLike,
@@ -132,10 +166,21 @@ pub(crate) fn walk(
     raw: Option<&str>,
     out: &mut Vec<Leaf>,
 ) {
+    let index = raw.map(LineIndex::new);
+    walk_indexed(table, prefix, index.as_ref(), out);
+}
+
+/// Recursive inner walker using a precomputed [`LineIndex`] (O(log L) per leaf, invariant I4).
+fn walk_indexed(
+    table: &dyn TableLike,
+    prefix: &KeyPath,
+    index: Option<&LineIndex<'_>>,
+    out: &mut Vec<Leaf>,
+) {
     for (name, item) in table.iter() {
         let key = prefix.child(name);
         if let Some(sub) = item.as_table_like() {
-            walk(sub, &key, raw, out);
+            walk_indexed(sub, &key, index, out);
             continue;
         }
         let key_start = table
@@ -143,10 +188,10 @@ pub(crate) fn walk(
             .and_then(|(k, _)| k.span())
             .map(|s| s.start);
         let start = key_start.or_else(|| item.span().map(|s| s.start));
-        let position = raw.zip(start).map(|(text, at)| line_col(text, at));
-        let end_line = raw
+        let position = index.zip(start).map(|(idx, at)| idx.line_col(at));
+        let end_line = index
             .zip(item.span())
-            .map(|(text, span)| line_col(text, span.end.saturating_sub(1)).0);
+            .map(|(idx, span)| idx.line_col(span.end.saturating_sub(1)).0);
         out.push(Leaf {
             key,
             item: item.clone(),

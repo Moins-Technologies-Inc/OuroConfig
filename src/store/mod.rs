@@ -355,8 +355,8 @@ impl Store {
                     .map(|p| p.contribution.layer)
                     .or_else(|| {
                         self.provenance
-                            .iter()
-                            .filter(|(k, _)| k.starts_with(key))
+                            .range(key..)
+                            .take_while(|(k, _)| k.starts_with(key))
                             .filter_map(|(_, provs)| provs.last().map(|p| p.contribution.layer))
                             .max()
                     })
