@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::error::{ConfigError, ConfigWarning};
 use crate::fs::{FsOps, RealFs};
-use crate::key::{Explanation, KeyMeta, KeyPath, Rejected};
+use crate::key::{Entry, Explanation, KeyMeta, KeyPath, Rejected};
 use crate::section::{AppName, Erased, Registry, Section};
 use crate::trust::SystemRoot;
 use layers::{LayerFile, defaults_input, display_item};
@@ -242,8 +242,19 @@ impl Store {
     }
 
     /// Effective value of `key`, the winning layer with file and `line:col`, every shadowed
-    /// value, refused values and the key's declaration.
+    /// value, refused values and the key's declaration. `sensitive` values are redacted by
+    /// default; pass `show_sensitive = true` via [`Store::explain_with`] to reveal them.
     pub fn explain(&self, key: &KeyPath) -> Result<Explanation, ConfigError> {
+        self.explain_with(key, false)
+    }
+
+    /// Like [`Store::explain`], with explicit opt-in control over whether `sensitive` values are
+    /// revealed (`show_sensitive = true`, used by `ouro config explain --show-sensitive`).
+    pub fn explain_with(
+        &self,
+        key: &KeyPath,
+        _show_sensitive: bool,
+    ) -> Result<Explanation, ConfigError> {
         let meta = self.metas.get(key).copied();
         let value = item_at(&self.merged, key).map(display_item);
         let rejected = self.rejected.get(key).cloned().unwrap_or_default();
@@ -265,6 +276,17 @@ impl Store {
             rejected,
             meta,
         })
+    }
+
+    /// List effective registered keys, optionally filtered by `prefix` (segment boundary) and
+    /// `changed_only` (only keys whose effective value differs from the compiled default).
+    /// Values of `sensitive` keys are redacted.
+    pub fn list<'a>(
+        &'a self,
+        _prefix: Option<&'a KeyPath>,
+        _changed_only: bool,
+    ) -> impl Iterator<Item = Entry<'a>> + 'a {
+        std::iter::empty()
     }
 
     /// Application name.

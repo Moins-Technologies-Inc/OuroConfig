@@ -303,6 +303,35 @@ impl KeyMeta {
     }
 }
 
+/// Result of [`crate::Store::list`]: one effective key entry, its winning layer, whether it
+/// differs from its compiled default, and its declaration metadata.
+///
+/// ```
+/// use ouro_config::{Entry, KeyPath, Layer};
+/// let entry = Entry {
+///     key: KeyPath::field("demo", "n"),
+///     value: Some("5".to_owned()),
+///     layer: Layer::Defaults,
+///     changed: false,
+///     meta: None,
+/// };
+/// assert!(!entry.changed);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry<'a> {
+    /// Full key path.
+    pub key: KeyPath,
+    /// Effective value as TOML text (`None` if unset; redacted to [`crate::REDACTED`] for
+    /// `sensitive` keys).
+    pub value: Option<String>,
+    /// Winning layer (`Layer::Defaults` if not overridden by any higher layer).
+    pub layer: Layer,
+    /// Whether the effective value differs from the compiled default.
+    pub changed: bool,
+    /// Declaration metadata, if the key is registered.
+    pub meta: Option<&'a KeyMeta>,
+}
+
 /// A value that was refused (type or validation error) and so does not take effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected {

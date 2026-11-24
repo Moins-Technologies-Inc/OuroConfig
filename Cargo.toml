@@ -55,11 +55,19 @@ name = "redaction"
 required-features = ["store"]
 
 [[test]]
+name = "secret_redaction"
+required-features = ["store"]
+
+[[test]]
 name = "section"
 required-features = ["store"]
 
 [[test]]
 name = "slice2_macros"
+required-features = ["store"]
+
+[[test]]
+name = "store_list"
 required-features = ["store"]
 
 [[test]]

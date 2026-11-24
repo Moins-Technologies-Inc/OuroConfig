@@ -74,6 +74,8 @@ mod macros;
 #[cfg(feature = "store")]
 mod migration;
 #[cfg(feature = "store")]
+mod secret;
+#[cfg(feature = "store")]
 mod section;
 #[cfg(feature = "store")]
 mod store;
@@ -90,10 +92,12 @@ pub use builtin::{ConfigSection, LayersConfig};
 pub use error::{ConfigError, ConfigWarning, FieldError, FieldErrorKind, Location, TrustRule};
 #[cfg(feature = "store")]
 pub use key::{
-    Contribution, Explanation, KeyMeta, KeyPath, Layer, Rejected, Reload, Source, UiHint,
+    Contribution, Entry, Explanation, KeyMeta, KeyPath, Layer, Rejected, Reload, Source, UiHint,
 };
 #[cfg(feature = "store")]
 pub use migration::{Migration, MigrationError, MigrationOp, apply_migrations};
+#[cfg(feature = "store")]
+pub use secret::{REDACTED, SecretProvider, SecretRef, SecretRefError};
 #[cfg(feature = "store")]
 pub use section::{AppName, Registry, RegistryBuilder, Section};
 #[cfg(feature = "store")]
