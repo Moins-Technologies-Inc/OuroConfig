@@ -116,6 +116,10 @@ pub mod __private {
     pub use serde;
     pub use toml_edit;
 
+    pub use crate::secret::{
+        HasSecret, REDACTED, SecretProbe, SecretProbeFallback, SecretProbeKnown,
+        redact_field_error_kind,
+    };
     pub use crate::section::{
         NamespaceFileView, SectionInfo, assert_key_meta_invariants, validate_registry_namespaces,
     };

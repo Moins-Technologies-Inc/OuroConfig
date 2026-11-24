@@ -142,12 +142,13 @@ pub(crate) fn prepare_versions(
                     migrated.insert((index, info.namespace));
                 }
                 Err(err) => {
+                    let err = crate::secret::redact_migration_error(err, registry, info.namespace);
                     tracing::error!(
                         layer = %input.layer,
                         namespace = info.namespace,
                         from = found,
                         to = info.version,
-                        error = %err,
+                        kind = err.kind_name(),
                         "config.migration_failed"
                     );
                     if trust == Trust::System {

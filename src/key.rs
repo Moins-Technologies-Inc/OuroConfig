@@ -317,11 +317,11 @@ impl KeyMeta {
 /// };
 /// assert!(!entry.changed);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Entry<'a> {
     /// Full key path.
     pub key: KeyPath,
-    /// Effective value as TOML text (`None` if unset; redacted to [`crate::REDACTED`] for
+    /// Effective value as TOML text (`None` if unset; redacted to `"<redacted>"` for
     /// `sensitive` keys).
     pub value: Option<String>,
     /// Winning layer (`Layer::Defaults` if not overridden by any higher layer).
@@ -330,6 +330,49 @@ pub struct Entry<'a> {
     pub changed: bool,
     /// Declaration metadata, if the key is registered.
     pub meta: Option<&'a KeyMeta>,
+}
+
+/// Debug wrapper for [`KeyMeta`] that redacts `default` when `redacted` is `true` (B-F17).
+struct RedactedMeta<'a> {
+    meta: &'a KeyMeta,
+    redacted: bool,
+}
+
+impl fmt::Debug for RedactedMeta<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let default = if self.redacted {
+            crate::secret::REDACTED
+        } else {
+            self.meta.default
+        };
+        f.debug_struct("KeyMeta")
+            .field("name", &self.meta.name)
+            .field("doc", &self.meta.doc)
+            .field("type_name", &self.meta.type_name)
+            .field("default", &default)
+            .field("range", &self.meta.range)
+            .field("reload", &self.meta.reload)
+            .field("ui", &self.meta.ui)
+            .field("advanced", &self.meta.advanced)
+            .field("sensitive", &self.meta.sensitive)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Entry<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let meta = self.meta.map(|m| RedactedMeta {
+            meta: m,
+            redacted: m.sensitive,
+        });
+        f.debug_struct("Entry")
+            .field("key", &self.key)
+            .field("value", &self.value)
+            .field("layer", &self.layer)
+            .field("changed", &self.changed)
+            .field("meta", &meta)
+            .finish()
+    }
 }
 
 /// A value that was refused (type or validation error) and so does not take effect.
@@ -342,7 +385,7 @@ pub struct Rejected {
 }
 
 /// Result of [`crate::Store::explain`]: effective value, winner, shadowed and refused values.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Explanation {
     /// Key.
     pub key: KeyPath,
@@ -356,6 +399,25 @@ pub struct Explanation {
     pub rejected: Vec<Rejected>,
     /// Declaration metadata, if the key is registered.
     pub meta: Option<KeyMeta>,
+    /// Whether redaction was active when this explanation was built.
+    pub(crate) redacted: bool,
+}
+
+impl fmt::Debug for Explanation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let meta = self.meta.as_ref().map(|m| RedactedMeta {
+            meta: m,
+            redacted: self.redacted && m.sensitive,
+        });
+        f.debug_struct("Explanation")
+            .field("key", &self.key)
+            .field("value", &self.value)
+            .field("winner", &self.winner)
+            .field("shadowed", &self.shadowed)
+            .field("rejected", &self.rejected)
+            .field("meta", &meta)
+            .finish()
+    }
 }
 
 impl fmt::Display for Explanation {
@@ -380,18 +442,8 @@ impl fmt::Display for Explanation {
             )?;
         }
         if let Some(meta) = &self.meta {
-            let redacted = meta.sensitive
-                && (self.value.as_deref() == Some(crate::REDACTED)
-                    || self
-                        .winner
-                        .as_ref()
-                        .is_some_and(|w| w.value == crate::REDACTED)
-                    || self
-                        .rejected
-                        .iter()
-                        .any(|r| r.contribution.value == crate::REDACTED));
-            let shown_default = if redacted {
-                crate::REDACTED
+            let shown_default = if self.redacted && meta.sensitive {
+                crate::secret::REDACTED
             } else {
                 meta.default
             };

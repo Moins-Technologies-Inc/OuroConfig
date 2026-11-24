@@ -10,6 +10,9 @@ use super::version::prepare_versions;
 use crate::DevBacktrace;
 use crate::error::{ConfigError, ConfigWarning, FieldError};
 use crate::key::{KeyPath, Rejected, Source};
+use crate::secret::{
+    redact_deserialize_reason, redact_field_error_kind, registry_key_touches_secret,
+};
 use crate::section::{Erased, LoadError, Registry, SectionInfo};
 
 /// Result of [`resolve`].
@@ -53,43 +56,17 @@ struct Ctx<'a> {
     excluded: BTreeSet<(usize, KeyPath)>,
 }
 
-/// Whether `key` is a `sensitive` registered key or lies beneath one.
-fn is_sensitive(registry: &Registry, key: &KeyPath) -> bool {
-    registry.sections().iter().any(|section| {
-        relative_to(key, section.namespace)
-            .and_then(|rel| rel.segments().first().cloned())
-            .is_some_and(|field| {
-                (section.keys)()
-                    .iter()
-                    .any(|m| m.name == field && m.sensitive)
-            })
-    })
-}
-
 /// Replace any value-quoting error text with a redacted description for `sensitive` keys
-/// (CORE-003 acceptance 9, closing review B-m8).
+/// (CORE-003 acceptance 9, invariant I1, closing review B-m8).
 fn redact_refusal(kind: Kind, reason: String) -> (Kind, String) {
     match kind {
         Kind::Unknown => (Kind::Unknown, reason),
         Kind::Deserialize(_) => {
-            let msg = format!("invalid value for sensitive key ({})", crate::REDACTED);
+            let msg = redact_deserialize_reason();
             (Kind::Deserialize(msg.clone()), msg)
         }
         Kind::Invalid(mut error) => {
-            let new_kind = match error.kind {
-                crate::error::FieldErrorKind::OutOfRange { expected, .. } => {
-                    crate::error::FieldErrorKind::OutOfRange {
-                        got: crate::REDACTED.to_owned(),
-                        expected,
-                    }
-                }
-                crate::error::FieldErrorKind::InvalidFormat { expected } => {
-                    crate::error::FieldErrorKind::InvalidFormat { expected }
-                }
-                crate::error::FieldErrorKind::Custom(_) => crate::error::FieldErrorKind::Custom(
-                    format!("validation failed for sensitive key ({})", crate::REDACTED),
-                ),
-            };
+            let new_kind = redact_field_error_kind(error.kind);
             let msg = new_kind.to_string();
             error.kind = new_kind;
             (Kind::Invalid(error), msg)
@@ -108,7 +85,7 @@ impl Ctx<'_> {
         kind: Kind,
         override_pos: Option<(Option<u32>, Option<u32>)>,
     ) -> Result<(), ConfigError> {
-        let (kind, reason) = if is_sensitive(self.registry, key) {
+        let (kind, reason) = if registry_key_touches_secret(self.registry, key) {
             redact_refusal(kind, reason)
         } else {
             (kind, reason)
@@ -250,9 +227,18 @@ pub(crate) fn resolve(
                     for error in errors {
                         let blamed = invalid_culprits(&merged, &error.key);
                         if blamed.is_empty() {
+                            let message = if registry_key_touches_secret(ctx.registry, &error.key) {
+                                let redacted = FieldError {
+                                    key: error.key.clone(),
+                                    kind: redact_field_error_kind(error.kind),
+                                };
+                                redacted.to_string()
+                            } else {
+                                error.to_string()
+                            };
                             return Err(ConfigError::Defaults {
                                 namespace: info.namespace,
-                                message: error.to_string(),
+                                message,
                             });
                         }
                         let reason = error.kind.to_string();
@@ -276,7 +262,8 @@ pub(crate) fn resolve(
                             Some(pos),
                         )?;
                     } else {
-                        for (input, key, reason) in culprits(info, &merged, &message)? {
+                        for (input, key, reason) in culprits(ctx.registry, info, &merged, &message)?
+                        {
                             ctx.refuse(
                                 input,
                                 &key,
@@ -401,6 +388,7 @@ fn relocate_via_file_view(
 /// The winning non-default values of `info`'s namespace that fail to load on top of the
 /// defaults alone. When no single value is to blame, every winning value is refused.
 fn culprits(
+    registry: &Registry,
     info: &SectionInfo,
     merged: &Merged,
     message: &str,
@@ -419,9 +407,15 @@ fn culprits(
         }
     }
     if candidates.is_empty() {
+        let ns_key = KeyPath::from_segments(info.namespace.split('.'));
+        let safe_message = if registry_key_touches_secret(registry, &ns_key) {
+            redact_deserialize_reason()
+        } else {
+            message.to_owned()
+        };
         return Err(ConfigError::Defaults {
             namespace: info.namespace,
-            message: message.to_owned(),
+            message: safe_message,
         });
     }
     let mut found = Vec::new();

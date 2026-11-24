@@ -130,7 +130,11 @@ macro_rules! __section_parse {
             fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 let mut debug = f.debug_struct(::core::stringify!($name));
                 $(
-                    $crate::__debug_field!($sens, debug, ::core::stringify!($field), &self.$field);
+                    if $sens || $crate::__type_has_secret!($fty) {
+                        debug.field(::core::stringify!($field), &$crate::__private::REDACTED);
+                    } else {
+                        debug.field(::core::stringify!($field), &self.$field);
+                    }
                 )*
                 debug.finish()
             }
@@ -160,45 +164,63 @@ macro_rules! __section_parse {
             type FileView = $crate::__private::NamespaceFileView<Self>;
 
             fn keys() -> &'static [$crate::KeyMeta] {
-                const KEYS: &[$crate::KeyMeta] = &[
-                    $(
-                        $crate::KeyMeta {
-                            name: ::core::stringify!($field),
-                            doc: ::core::concat!($($fdoc, "\n",)*),
-                            type_name: ::core::stringify!($fty),
-                            default: ::core::stringify!($default),
-                            range: $crate::__opt_str!($(::core::stringify!($range))?),
-                            reload: $crate::__reload!($reload),
-                            ui: $crate::__ui!($($ui)*),
-                            advanced: $adv,
-                            sensitive: $sens,
-                        },
-                    )*
-                ];
-                const {
-                    $crate::__private::assert_key_meta_invariants($ver, KEYS);
-                }
-                KEYS
+                static KEYS: ::std::sync::LazyLock<::std::vec::Vec<$crate::KeyMeta>> =
+                    ::std::sync::LazyLock::new(|| {
+                        ::std::vec![
+                            $(
+                                $crate::KeyMeta {
+                                    name: ::core::stringify!($field),
+                                    doc: ::core::concat!($($fdoc, "\n",)*),
+                                    type_name: ::core::stringify!($fty),
+                                    default: ::core::stringify!($default),
+                                    range: $crate::__opt_str!($(::core::stringify!($range))?),
+                                    reload: $crate::__reload!($reload),
+                                    ui: $crate::__ui!($($ui)*),
+                                    advanced: $adv,
+                                    sensitive: $sens || $crate::__type_has_secret!($fty),
+                                },
+                            )*
+                        ]
+                    });
+                KEYS.as_slice()
             }
 
-            fn validate(&self, errors: &mut ::std::vec::Vec<$crate::FieldError>) {
-                let _ = &errors;
+            fn validate(&self, _errors: &mut ::std::vec::Vec<$crate::FieldError>) {
                 $(
                     $(
                         if !::core::matches!(self.$field, $range) {
-                            errors.push($crate::FieldError::new(
+                            let kind = if $sens || $crate::__type_has_secret!($fty) {
+                                $crate::__private::redact_field_error_kind(
+                                    $crate::FieldErrorKind::OutOfRange {
+                                        got: ::std::string::String::new(),
+                                        expected: ::core::stringify!($range),
+                                    },
+                                )
+                            } else {
+                                $crate::FieldErrorKind::OutOfRange {
+                                    got: ::std::format!("{:?}", &self.$field),
+                                    expected: ::core::stringify!($range),
+                                }
+                            };
+                            _errors.push($crate::FieldError::new(
                                 $ns,
                                 ::core::stringify!($field),
-                                $crate::FieldErrorKind::OutOfRange {
-                                    got: $crate::__out_of_range_got!($sens, &self.$field),
-                                    expected: ::core::stringify!($range),
-                                },
+                                kind,
                             ));
                         }
                     )?
                     $(
                         if let ::core::result::Result::Err(kind) = $check(&self.$field) {
-                            errors.push($crate::FieldError::new($ns, ::core::stringify!($field), kind));
+                            let kind = if $sens || $crate::__type_has_secret!($fty) {
+                                $crate::__private::redact_field_error_kind(kind)
+                            } else {
+                                kind
+                            };
+                            _errors.push($crate::FieldError::new(
+                                $ns,
+                                ::core::stringify!($field),
+                                kind,
+                            ));
                         }
                     )?
                 )*
@@ -421,28 +443,15 @@ macro_rules! __section_tail {
     };
 }
 
-/// Format a field in `Debug`, redacting `sensitive` fields (internal).
+/// Evaluate whether `$fty` contains a [`SecretRef`](crate::SecretRef) at any depth (internal).
 #[doc(hidden)]
 #[macro_export]
-macro_rules! __debug_field {
-    (true, $debug:ident, $name:expr, $_val:expr) => {
-        $debug.field($name, &$crate::REDACTED);
-    };
-    (false, $debug:ident, $name:expr, $val:expr) => {
-        $debug.field($name, $val);
-    };
-}
-
-/// Format `OutOfRange.got`, redacting `sensitive` fields (internal).
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __out_of_range_got {
-    (true, $_val:expr) => {
-        ::std::string::String::from($crate::REDACTED)
-    };
-    (false, $val:expr) => {
-        ::std::format!("{:?}", $val)
-    };
+macro_rules! __type_has_secret {
+    ($fty:ty) => {{
+        #[allow(unused_imports)]
+        use $crate::__private::{SecretProbe, SecretProbeFallback as _, SecretProbeKnown as _};
+        (&&SecretProbe::<$fty>::NEW).is_secret()
+    }};
 }
 
 /// Expand a `migrations { ... }` block into a `&[Migration]` slice (internal).

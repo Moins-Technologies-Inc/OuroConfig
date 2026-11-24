@@ -3,7 +3,7 @@
 
 pub(crate) mod dirs;
 pub(crate) mod layers;
-mod merge;
+pub(crate) mod merge;
 mod repair;
 mod resolve;
 mod user;
@@ -16,6 +16,9 @@ use std::sync::Arc;
 use crate::error::{ConfigError, ConfigWarning};
 use crate::fs::{FsOps, RealFs};
 use crate::key::{Entry, Explanation, KeyMeta, KeyPath, Layer, Rejected};
+use crate::secret::{
+    key_is_sensitive_or_child, key_touches_secret, redact_contribution_value, redact_item_display,
+};
 use crate::section::{AppName, Erased, Registry, Section};
 use crate::trust::SystemRoot;
 use layers::{LayerFile, defaults_input, display_item};
@@ -242,22 +245,19 @@ impl Store {
             })
     }
 
-    /// Whether `key` is a `sensitive` registered key or lies beneath one.
-    fn is_sensitive(&self, key: &KeyPath) -> bool {
-        self.metas
-            .iter()
-            .any(|(k, m)| m.sensitive && (k == key || key.starts_with(k)))
-    }
-
     /// Effective value of `key`, the winning layer with file and `line:col`, every shadowed
-    /// value, refused values and the key's declaration. `sensitive` values are redacted by
-    /// default; pass `show_sensitive = true` via [`Store::explain_with`] to reveal them.
+    /// value, refused values and the key's declaration. `sensitive` values and [`crate::SecretRef`]
+    /// locators are redacted by default (including on ancestor tables).
     pub fn explain(&self, key: &KeyPath) -> Result<Explanation, ConfigError> {
         self.explain_with(key, false)
     }
 
     /// Like [`Store::explain`], with explicit opt-in control over whether `sensitive` values are
     /// revealed (`show_sensitive = true`, used by `ouro config explain --show-sensitive`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::UnknownKey`] if `key` is neither registered nor present in any layer.
     ///
     /// ```
     /// use ouro_config::{ConfigDirs, KeyPath, OpenOptions, Registry, Store};
@@ -274,29 +274,31 @@ impl Store {
         show_sensitive: bool,
     ) -> Result<Explanation, ConfigError> {
         let meta = self.metas.get(key).copied();
-        let mut value = item_at(&self.merged, key).map(display_item);
+        let raw_item = item_at(&self.merged, key);
         let mut rejected = self.rejected.get(key).cloned().unwrap_or_default();
         let mut history: Vec<_> = self
             .provenance
             .get(key)
             .map(|p| p.iter().map(|p| p.contribution.clone()).collect())
             .unwrap_or_default();
-        if meta.is_none() && value.is_none() && history.is_empty() && rejected.is_empty() {
+        if meta.is_none() && raw_item.is_none() && history.is_empty() && rejected.is_empty() {
             return Err(ConfigError::UnknownKey { key: key.clone() });
         }
+        let value =
+            raw_item.map(|item| redact_item_display(item, key, &self.metas, show_sensitive));
+        let sensitive = key_is_sensitive_or_child(&self.metas, key);
+        let redacted = !show_sensitive && key_touches_secret(&self.metas, key);
         let mut winner = history.pop();
         history.reverse();
-        if self.is_sensitive(key) && !show_sensitive {
-            value = value.map(|_| crate::REDACTED.to_owned());
-            if let Some(w) = &mut winner {
-                w.value = crate::REDACTED.to_owned();
-            }
-            for shadowed in &mut history {
-                shadowed.value = crate::REDACTED.to_owned();
-            }
-            for item in &mut rejected {
-                item.contribution.value = crate::REDACTED.to_owned();
-            }
+        if let Some(w) = &mut winner {
+            w.value = redact_contribution_value(&w.value, sensitive, show_sensitive);
+        }
+        for shadowed in &mut history {
+            shadowed.value = redact_contribution_value(&shadowed.value, sensitive, show_sensitive);
+        }
+        for item in &mut rejected {
+            item.contribution.value =
+                redact_contribution_value(&item.contribution.value, sensitive, show_sensitive);
         }
         Ok(Explanation {
             key: key.clone(),
@@ -305,6 +307,7 @@ impl Store {
             shadowed: history,
             rejected,
             meta,
+            redacted,
         })
     }
 
@@ -358,11 +361,8 @@ impl Store {
                             .max()
                     })
                     .unwrap_or(Layer::Defaults);
-                let value = if meta.sensitive {
-                    raw_value.map(|_| crate::REDACTED.to_owned())
-                } else {
-                    raw_value
-                };
+                let value = item_at(&self.merged, key)
+                    .map(|item| redact_item_display(item, key, &self.metas, false));
                 Some(Entry {
                     key: key.clone(),
                     value,

@@ -143,6 +143,19 @@ pub enum MigrationError {
     },
 }
 
+impl MigrationError {
+    /// Static category name of this failure, safe for structured logs (never quotes values).
+    pub(crate) const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::NoPath { .. } => "no_path",
+            Self::InvalidStep { .. } => "invalid_step",
+            Self::Downgrade { .. } => "downgrade",
+            Self::Conflict { .. } => "conflict",
+            Self::Transform { .. } => "transform",
+        }
+    }
+}
+
 /// An item moved out of its source namespace by [`MigrationOp::Move`].
 pub(crate) struct MovedItem {
     pub(crate) to_namespace: &'static str,

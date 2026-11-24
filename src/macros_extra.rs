@@ -87,6 +87,12 @@ macro_rules! __section_type_emit {
                 }
             }
         }
+
+        impl $crate::__private::HasSecret for $name {
+            fn has_secret() -> bool {
+                false $( || $crate::__type_has_secret!($fty) )*
+            }
+        }
     };
 }
 
