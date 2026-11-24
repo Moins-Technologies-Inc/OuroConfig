@@ -79,6 +79,8 @@ mod section;
 mod store;
 #[cfg(feature = "store")]
 mod trust;
+#[cfg(feature = "store")]
+mod types;
 
 #[cfg(feature = "store")]
 pub use builtin::{ConfigSection, LayersConfig};
@@ -96,6 +98,8 @@ pub use section::{AppName, Registry, RegistryBuilder, Section};
 pub use store::{ConfigDirs, OpenOptions, RepairOutcome, RepairPlan, Store, Trust, WritableLayer};
 #[cfg(feature = "store")]
 pub use trust::SystemRoot;
+#[cfg(feature = "store")]
+pub use types::{DynamicTable, EnumMap, KeyEnum};
 
 /// Re-exports for macro expansions. Not part of the semver contract.
 #[cfg(feature = "store")]
