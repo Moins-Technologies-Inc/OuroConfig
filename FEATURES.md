@@ -4,8 +4,8 @@ Status values: Planned, In progress, Review, Done. Every row links its plan in t
 
 | ID | Feature | Plan | Status |
 |---|---|---|---|
-| CORE-003 | Layered typed configuration (`ouro-config`: `Trust::User`/`Trust::System`, `section!`, `ConfigError`, merge/provenance, `schema`) | [CORE-003-ouro-config.md](https://github.com/Moins-Technologies-Inc/OuroHub/blob/main/plans/ouro-core/CORE-003-ouro-config.md) | In progress (slice 1 review round 4 fixed: delta review 3 and security review 3; re-review pending) |
-| CORE-003c | Shared atomic filesystem writer (`ouro_config::fs`: `FsOps`, `RealFs`, `Root`, `Dir`, `stage`/`commit`, `discard_staged`, `remove`, `read_back`, `fsync_dir`) | [CORE-003-ouro-config.md](https://github.com/Moins-Technologies-Inc/OuroHub/blob/main/plans/ouro-core/CORE-003-ouro-config.md) | Review (slice 1, round 4 fixed) |
+| CORE-003 | Layered typed configuration (`ouro-config`: `Trust::User`/`Trust::System`, `section!`, `ConfigError`, merge/provenance, `schema`) | [CORE-003-ouro-config.md](https://github.com/Moins-Technologies-Inc/OuroHub/blob/main/plans/ouro-core/CORE-003-ouro-config.md) | In progress (slice 1 merged in PR #5; later slices pending) |
+| CORE-003c | Shared atomic filesystem writer (`ouro_config::fs`: `FsOps`, `RealFs`, `Root`, `Dir`, `stage`/`commit`, `discard_staged`, `remove`, `read_back`, `fsync_dir`) | [CORE-003-ouro-config.md](https://github.com/Moins-Technologies-Inc/OuroHub/blob/main/plans/ouro-core/CORE-003-ouro-config.md) | In progress (slice 1 merged in PR #5; post-unlink `CommittedUnverified` tracked in #3) |
 
 ## Slice 1 (issues #1, #2)
 
