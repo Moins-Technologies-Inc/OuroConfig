@@ -16,6 +16,19 @@ use crate::error::ConfigError;
 use crate::fs::{Dir, Expect, FsOps, ModeSpec, WriteOpts, atomic_replace, fingerprint};
 use crate::key::{KeyPath, Layer};
 
+/// Shared write-refusal guard for files containing a newer-than-binary namespace (invariant I2,
+/// CORE-003 acceptance 6).
+pub(crate) fn check_newer_version(file: &LayerFile) -> Result<(), ConfigError> {
+    if let Some(nv) = file.newer_versions.first() {
+        return Err(ConfigError::NewerVersion {
+            namespace: nv.namespace,
+            found: nv.found,
+            supported: nv.supported,
+        });
+    }
+    Ok(())
+}
+
 /// Plan, confirm and apply the repair of `layer` among `files`.
 pub(crate) fn repair<F: FsOps>(
     fs: &F,
@@ -35,6 +48,7 @@ pub(crate) fn repair<F: FsOps>(
     let Some(file) = files.iter().find(|f| f.layer == wanted && f.writable) else {
         return Ok(RepairOutcome::NothingToRepair);
     };
+    check_newer_version(file)?;
     if file.syntax.is_none() && file.invalid.is_empty() {
         return Ok(RepairOutcome::NothingToRepair);
     }

@@ -57,6 +57,14 @@ impl LayerInput {
     }
 }
 
+/// A namespace in a layer file whose schema version is newer than this binary (invariant I2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NewerVersionRecord {
+    pub(crate) namespace: &'static str,
+    pub(crate) found: u32,
+    pub(crate) supported: u32,
+}
+
 /// A User-trust layer file kept for [`crate::Store::repair`].
 #[derive(Debug, Clone)]
 pub(crate) struct LayerFile {
@@ -69,6 +77,8 @@ pub(crate) struct LayerFile {
     pub(crate) syntax: Option<String>,
     /// Refused values.
     pub(crate) invalid: Vec<Refused>,
+    /// Namespaces in this file with `version > S::VERSION`; any entry refuses writes (I2).
+    pub(crate) newer_versions: Vec<NewerVersionRecord>,
 }
 
 /// A refused value of a layer file, for repair.

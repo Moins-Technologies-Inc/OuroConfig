@@ -188,6 +188,7 @@ fn read_first<const N: usize>(
         writable: candidate.writable,
         syntax: None,
         invalid: Vec::new(),
+        newer_versions: Vec::new(),
     };
     let parsed = parse_leaves(&file.bytes);
     let input = match parsed {

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use toml_edit::Table;
 
 use super::Trust;
-use super::layers::{LayerInput, Leaf, walk};
+use super::layers::{LayerFile, LayerInput, Leaf, NewerVersionRecord, walk};
 use super::merge::{insert, relative_to};
 use crate::DevBacktrace;
 use crate::error::{ConfigError, ConfigWarning};
@@ -29,6 +29,7 @@ pub(crate) fn prepare_versions(
     inputs: &mut [LayerInput],
     trust: Trust,
     warnings: &mut Vec<ConfigWarning>,
+    files: &mut [LayerFile],
     read_only_namespaces: &mut BTreeSet<&'static str>,
     migrated: &mut BTreeSet<(usize, &'static str)>,
 ) -> Result<(), ConfigError> {
@@ -77,6 +78,13 @@ pub(crate) fn prepare_versions(
             }
             if found > info.version {
                 read_only_namespaces.insert(info.namespace);
+                if let Some(file) = input.file.and_then(|idx| files.get_mut(idx)) {
+                    file.newer_versions.push(NewerVersionRecord {
+                        namespace: info.namespace,
+                        found,
+                        supported: info.version,
+                    });
+                }
                 tracing::warn!(
                     layer = %input.layer,
                     namespace = info.namespace,

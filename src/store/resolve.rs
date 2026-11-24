@@ -200,6 +200,7 @@ pub(crate) fn resolve(
         inputs,
         trust,
         warnings,
+        files,
         &mut read_only_namespaces,
         &mut migrated,
     )?;
@@ -212,7 +213,7 @@ pub(crate) fn resolve(
         rejected: BTreeMap::new(),
         excluded: BTreeSet::new(),
     };
-    check_unknown(registry, &mut ctx, strict)?;
+    check_unknown(registry, &mut ctx, strict, &read_only_namespaces)?;
     loop {
         let merged = merge(ctx.inputs, &ctx.excluded);
         let mut sections = BTreeMap::new();
@@ -442,7 +443,15 @@ fn culprits(
 }
 
 /// Warn about (or, with `config.strict`, refuse) keys no registered section declares.
-fn check_unknown(registry: &Registry, ctx: &mut Ctx<'_>, strict: bool) -> Result<(), ConfigError> {
+///
+/// Keys inside a newer-than-binary namespace (`read_only_namespaces`) are exempt from
+/// `config.strict` refusal so known keys still load (CORE-003 acceptance 6, invariant I2).
+fn check_unknown(
+    registry: &Registry,
+    ctx: &mut Ctx<'_>,
+    strict: bool,
+    read_only_namespaces: &BTreeSet<&'static str>,
+) -> Result<(), ConfigError> {
     let all: Vec<String> = registry
         .sections()
         .iter()
@@ -457,7 +466,10 @@ fn check_unknown(registry: &Registry, ctx: &mut Ctx<'_>, strict: bool) -> Result
             if is_known(registry, &leaf.key) {
                 continue;
             }
-            if strict {
+            let in_newer_namespace = read_only_namespaces
+                .iter()
+                .any(|ns| relative_to(&leaf.key, ns).is_some());
+            if strict && !in_newer_namespace {
                 ctx.refuse(
                     index,
                     &leaf.key,
