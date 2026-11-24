@@ -10,8 +10,9 @@
 //!   opened and again once its lock is held (review R3-3). It stays there for good; a
 //!   `.ouro.lock` of the user that others can open or that has a second link is replaced by
 //!   a fresh one when nobody holds it and it is empty or hard-linked (review R2-1, R3-1); a
-//!   non-empty one with a single link is refused, never deleted. A writer that finds the bad file busy (another
-//!   writer repairing it) retries within its [`LockPolicy`], then fails closed (review R3-6).
+//!   non-empty one with a single link is refused, never deleted. A writer that finds the bad file
+//!   busy (another writer repairing it) retries within its [`LockPolicy`], then fails closed
+//!   (review R3-6).
 //! - Trusted writes ([`super::Dir::open_trusted`]): `<dev>-<ino>.lock` (the target directory's
 //!   device and inode in hex) in a [`LockDir`] that only the trusted owner can write, created
 //!   `0600`. Nobody else can open it, so nobody else can lock it.
@@ -73,9 +74,10 @@ const LOCK_FLAGS: OFlags = OFlags::RDONLY
 ///
 /// Each attempt is a non-blocking `flock(LOCK_EX | LOCK_NB)`, which changes nothing when it
 /// fails, so retrying it is idempotent (E15). The same attempts also bound the re-opens of a
-/// User lock file that a repair replaced and the waits for a busy repair (review R3-6). The policy is bounded (review B-m6): 1 to
-/// 10 000 attempts, 1 ms to 1 s apart, at most 60 s in total. Callers fill it from their own
-/// TOML settings and get [`FsError::InvalidLockPolicy`] outside those bounds.
+/// User lock file that a repair replaced and the waits for a busy repair (review R3-6). The
+/// policy is bounded (review B-m6): 1 to 10 000 attempts, 1 ms to 1 s apart, at most 60 s in
+/// total. Callers fill it from their own TOML settings and get [`FsError::InvalidLockPolicy`]
+/// outside those bounds.
 ///
 /// ```
 /// use ouro_config::fs::LockPolicy;
@@ -272,7 +274,11 @@ impl<'a, F: FsOps> DirLock<'a, F> {
                 }
                 Ok(()) if tries.next(false) => {
                     // A repair replaced the lock file after it was opened: lock the new one.
-                    tracing::debug!(path = %dir.path().display(), attempt = tries.used, "fs.lock_file_replaced");
+                    tracing::debug!(
+                        path = %dir.path().display(),
+                        attempt = tries.used,
+                        "fs.lock_file_replaced"
+                    );
                     (fd, stat) = open_lock_file(fs, dir, &mut tries)?;
                 }
                 Ok(()) => {
@@ -283,10 +289,19 @@ impl<'a, F: FsOps> DirLock<'a, F> {
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock && tries.next(true) => {
-                    tracing::debug!(path = %dir.path().display(), attempt = tries.used, "fs.lock_busy");
+                    tracing::debug!(
+                        path = %dir.path().display(),
+                        attempt = tries.used,
+                        "fs.lock_busy"
+                    );
                 }
                 Err(error) => {
-                    tracing::warn!(path = %dir.path().display(), attempt = tries.used, %error, "fs.lock_failed");
+                    tracing::warn!(
+                        path = %dir.path().display(),
+                        attempt = tries.used,
+                        %error,
+                        "fs.lock_failed"
+                    );
                     return Err(FsError::Lock {
                         path: dir.path().to_path_buf(),
                         op: FsOp::Lock,
@@ -413,10 +428,11 @@ fn open_lock_file<F: FsOps>(
 }
 
 /// A User lock file that fails [`check_lock_file`] only for its mode or link count, and
-/// whose removal loses no data (review R2-1, R3-1): a regular file of the effective uid that
-/// is empty (every lock file this crate creates is) or has another link that keeps its
-/// bytes. A non-empty file with one link is not ours to delete: it stays refused, logged
-/// with the remedy.
+/// whose removal loses no data against Ouro writers (review R2-1, R3-1, R4-2; see
+/// [`repair_user_lock`] for the same-uid non-Ouro race residual): a regular file of the effective
+/// uid that is empty (every lock file this crate creates is) or has another link that keeps its
+/// bytes. A non-empty file with one link is not ours to delete: it stays refused, logged with the
+/// remedy.
 fn repairable(stat: &Stat, euid: u32, path: &Path) -> bool {
     let ours =
         FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_uid == euid;
@@ -450,9 +466,12 @@ enum Repair {
 /// Safe against other Ouro writers: none ever locks a refused file, and the unlink happens
 /// only while this call holds `LOCK_EX` on the refused inode, after checking that the name
 /// still points at it and that the inode is still empty or hard-linked (review R3-1), so two
-/// repairs cannot both unlink, no bytes are lost, and a writer that opened the old inode
-/// notices the replacement under its lock ([`still_named`]) and retries. A busy or replaced
-/// file is reported to the caller, which retries within its [`LockPolicy`] (review R3-6).
+/// repairs cannot both unlink, no bytes are lost against Ouro writers, and a writer that opened
+/// the old inode notices the replacement under its lock ([`still_named`]) and retries. Residual
+/// (review R4-2): Linux has no unlink-by-inode, so a same-uid non-Ouro process acting in the
+/// one-syscall gap between the under-lock `fstat` re-check and `unlinkat` (appending bytes,
+/// removing the other link, or renaming onto `.ouro.lock`) can still lose those bytes. A busy or
+/// replaced file is reported to the caller, which retries within its [`LockPolicy`] (review R3-6).
 fn repair_user_lock<F: FsOps>(
     fs: &F,
     dir: &Dir,

@@ -534,9 +534,10 @@ pub fn stage<F: FsOps>(
 /// Two accepted limits, both fail-safe:
 ///
 /// - On a `grpid` (`bsdgroups`) mount the kernel gives every new file the directory's group,
-///   setgid or not. This rule gives the effective gid there instead: the writer's own group,
-///   with the new-file mode re-applied afterwards (`0600` for `ModeSpec::Preserve`), so the
-///   file is never given to a group the writer is not in (review R3-4).
+///   setgid or not. Outside a setgid directory this rule gives the effective gid instead: the
+///   writer's own group, with the new-file mode re-applied afterwards (`0600` for
+///   `ModeSpec::Preserve`), so the file is never given to a group the writer is not in (review
+///   R3-4, R4-4).
 /// - In a setgid directory whose group the writer is not a member of (only root can set one
 ///   up), the `fchown` fails with `EPERM` and the commit fails with [`FsError::Permission`]
 ///   before the rename, although the kernel would give that group to a new file. Nothing is
