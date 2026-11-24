@@ -539,3 +539,85 @@ fn discard_staged_fault_sweep_separates_pre_and_post_unlink_failures() {
     assert!(before_unlink >= 3, "before_unlink={before_unlink}");
     assert!(after_unlink >= 1, "after_unlink={after_unlink}");
 }
+
+/// Review Track B Finding 1 (mutants R15, R16): post-unlink `fsync_dir` failure must become
+/// `FsError::CommittedUnverified { durable: false, .. }` for every errno and error variant
+/// (`ENOSPC` / `EINTR` -> `FsError::Io`, `EACCES` -> `FsError::Permission`), in both `remove`
+/// and `discard_staged`.
+#[test]
+fn post_unlink_dir_fsync_wraps_every_errno_and_error_variant() {
+    for (errno, expect_permission) in [(28, false), (4, false), (13, true)] {
+        let t = tmp();
+        let target = t.path().join("t.conf");
+        std::fs::write(&target, "old\n").unwrap();
+        let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+        let fs = RecFs::default();
+        *fs.fail_op.borrow_mut() = Some(("fsync", errno));
+        let err = remove(&fs, &dir, c"t.conf", &Expect::Any).unwrap_err();
+        assert!(err.is_committed(), "remove errno {errno}: {err:?}");
+        match &err {
+            FsError::CommittedUnverified {
+                path,
+                durable,
+                source,
+            } => {
+                assert_eq!(path, &target);
+                assert!(!durable, "remove errno {errno}: durable must be false");
+                assert_eq!(source.op(), Some(FsOp::FsyncDir), "{source:?}");
+                assert_eq!(source.path(), Some(t.path()));
+                assert_eq!(
+                    matches!(source.as_ref(), FsError::Permission { .. }),
+                    expect_permission,
+                    "remove errno {errno}: {source:?}"
+                );
+            }
+            other => panic!("remove errno {errno}: expected CommittedUnverified, got {other:?}"),
+        }
+        assert!(!target.exists(), "remove errno {errno}: target present");
+
+        let t = tmp();
+        let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+        let tx = TxId::new("tx3").unwrap();
+        let staged = stage(
+            &RealFs,
+            &dir,
+            c"t.conf",
+            b"staged\n",
+            &WriteOpts::default(),
+            StageTag::Tx(tx.clone()),
+        )
+        .unwrap();
+        let stage_path = t.path().join(staged.temp_name().to_str().unwrap());
+        let fs = RecFs::default();
+        *fs.fail_op.borrow_mut() = Some(("fsync", errno));
+        let err = discard_staged(&fs, &dir, &tx, c"t.conf", OwnerSpec::Preserve).unwrap_err();
+        assert!(err.is_committed(), "discard_staged errno {errno}: {err:?}");
+        match &err {
+            FsError::CommittedUnverified {
+                path,
+                durable,
+                source,
+            } => {
+                assert_eq!(path, &stage_path);
+                assert!(
+                    !durable,
+                    "discard_staged errno {errno}: durable must be false"
+                );
+                assert_eq!(source.op(), Some(FsOp::FsyncDir), "{source:?}");
+                assert_eq!(source.path(), Some(t.path()));
+                assert_eq!(
+                    matches!(source.as_ref(), FsError::Permission { .. }),
+                    expect_permission,
+                    "discard_staged errno {errno}: {source:?}"
+                );
+            }
+            other => {
+                panic!("discard_staged errno {errno}: expected CommittedUnverified, got {other:?}")
+            }
+        }
+        assert!(
+            !stage_path.exists(),
+            "discard_staged errno {errno}: stage file present"
+        );
+    }
+}
