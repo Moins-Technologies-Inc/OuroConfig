@@ -22,8 +22,9 @@ use std::os::unix::fs::MetadataExt;
 
 use common::{RecFs, names, tmp};
 use ouro_config::fs::{
-    Dir, Expect, FlockOperation, FsError, FsOp, FsOps, Gid, Mode, OFlags, RealFs, RenameFlags,
-    ResolveFlags, StageTag, Stat, TxId, Uid, WriteOpts, atomic_replace, fingerprint, remove, stage,
+    Dir, Expect, FlockOperation, FsError, FsOp, FsOps, Gid, Mode, OFlags, OwnerSpec, RealFs,
+    RenameFlags, ResolveFlags, StageTag, Stat, TxId, Uid, WriteOpts, atomic_replace,
+    discard_staged, fingerprint, remove, stage,
 };
 
 /// `RealFs`, except that the chosen call fails with `EIO` once the rename has happened (or,
@@ -319,4 +320,222 @@ fn every_file_open_of_the_writer_sets_o_noctty() {
     remove(&fs, &dir, c"a.toml", &Expect::Fingerprint(done.fingerprint)).unwrap();
     assert!(fs.opens.borrow().len() >= 4, "{:?}", fs.opens.borrow());
     assert_eq!(fs.opens_without_noctty(), []);
+}
+
+/// Issue #3 (CORE-003 R75-5): a `fsync_dir` failure after `remove`'s `unlinkat` succeeds is
+/// `FsError::CommittedUnverified { durable: false, .. }` naming the target, with `FsOp::FsyncDir`.
+#[test]
+fn remove_dir_fsync_failure_after_unlink_is_committed_unverified() {
+    let t = tmp();
+    let target = t.path().join("t.conf");
+    std::fs::write(&target, "old\n").unwrap();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let fs = RecFs::default();
+    fs.fail_dir_fsync.set(true);
+    let err = remove(&fs, &dir, c"t.conf", &Expect::Any).unwrap_err();
+    assert!(err.is_committed(), "{err:?}");
+    match &err {
+        FsError::CommittedUnverified {
+            path,
+            durable,
+            source,
+        } => {
+            assert_eq!(path, &target);
+            assert!(!durable, "dir fsync failed: durable must be false");
+            assert_eq!(source.op(), Some(FsOp::FsyncDir), "{source:?}");
+            assert_eq!(source.path(), Some(t.path()));
+        }
+        other => panic!("expected CommittedUnverified, got {other:?}"),
+    }
+    assert_eq!(err.op(), Some(FsOp::FsyncDir));
+    assert_eq!(err.path(), Some(target.as_path()));
+    assert!(!target.exists(), "target was unlinked before fsync_dir");
+}
+
+/// Issue #3 (CORE-003 R75-5): a `fsync_dir` failure after `discard_staged`'s `unlinkat` succeeds
+/// is `FsError::CommittedUnverified { durable: false, .. }` naming the stage file.
+#[test]
+fn discard_staged_dir_fsync_failure_after_unlink_is_committed_unverified() {
+    let t = tmp();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let tx = TxId::new("tx3").unwrap();
+    let staged = stage(
+        &RealFs,
+        &dir,
+        c"t.conf",
+        b"staged\n",
+        &WriteOpts::default(),
+        StageTag::Tx(tx.clone()),
+    )
+    .unwrap();
+    let stage_path = t.path().join(staged.temp_name().to_str().unwrap());
+    let fs = RecFs::default();
+    fs.fail_dir_fsync.set(true);
+    let err = discard_staged(&fs, &dir, &tx, c"t.conf", OwnerSpec::Preserve).unwrap_err();
+    assert!(err.is_committed(), "{err:?}");
+    match &err {
+        FsError::CommittedUnverified {
+            path,
+            durable,
+            source,
+        } => {
+            assert_eq!(path, &stage_path);
+            assert!(!durable, "dir fsync failed: durable must be false");
+            assert_eq!(source.op(), Some(FsOp::FsyncDir), "{source:?}");
+            assert_eq!(source.path(), Some(t.path()));
+        }
+        other => panic!("expected CommittedUnverified, got {other:?}"),
+    }
+    assert_eq!(err.op(), Some(FsOp::FsyncDir));
+    assert_eq!(err.path(), Some(stage_path.as_path()));
+    assert!(
+        !stage_path.exists(),
+        "stage file was unlinked before fsync_dir"
+    );
+}
+
+/// Issue #3 (CORE-003 R75-5): sweeping a fault across every `FsOps` call of `remove` shows that
+/// every failure before `unlinkat` succeeds means nothing changed (`!is_committed()`), and every
+/// failure after `unlinkat` succeeds is `CommittedUnverified { durable: false, .. }`.
+#[test]
+fn remove_fault_sweep_separates_pre_and_post_unlink_failures() {
+    let make = || {
+        let t = tmp();
+        let target = t.path().join("t.conf");
+        std::fs::write(&target, b"old\n").unwrap();
+        let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+        let stat = RealFs
+            .fstatat_nofollow(dir.as_fd(), c"t.conf")
+            .unwrap()
+            .unwrap();
+        let expect = Expect::Fingerprint(fingerprint(&stat, b"old\n"));
+        (t, target, dir, expect)
+    };
+    let total = {
+        let (_t, _target, dir, expect) = make();
+        let fs = RecFs::default();
+        remove(&fs, &dir, c"t.conf", &expect).unwrap();
+        fs.calls.borrow().len()
+    };
+    assert!(total >= 5, "suspiciously few calls: {total}");
+    let (mut before_unlink, mut after_unlink) = (0usize, 0usize);
+    for n in 0..total {
+        let (_t, target, dir, expect) = make();
+        let fs = RecFs::default();
+        fs.fail_at.set(Some(n));
+        let result = remove(&fs, &dir, c"t.conf", &expect);
+        let unlinked = fs.calls.borrow().iter().take(n).any(|c| *c == "unlinkat");
+        let exists = target.exists();
+        match result {
+            Ok(()) => {
+                assert!(unlinked, "call {n}: Ok without unlink");
+                assert!(!exists, "call {n}: Ok with target still present");
+            }
+            Err(err) if unlinked => {
+                after_unlink += 1;
+                assert!(err.is_committed(), "call {n}: {err:?}");
+                assert!(
+                    matches!(
+                        &err,
+                        FsError::CommittedUnverified {
+                            path,
+                            durable: false,
+                            source,
+                        } if path == &target && source.op() == Some(FsOp::FsyncDir)
+                    ),
+                    "call {n}: {err:?}"
+                );
+                assert!(!exists, "call {n}: post-unlink failure with target present");
+            }
+            Err(err) => {
+                before_unlink += 1;
+                assert!(!err.is_committed(), "call {n}: {err:?}");
+                assert!(
+                    !matches!(err, FsError::CommittedUnverified { .. }),
+                    "call {n}: {err:?}"
+                );
+                assert!(exists, "call {n}: pre-unlink failure lost the target");
+                assert_eq!(std::fs::read(&target).unwrap(), b"old\n");
+            }
+        }
+    }
+    assert!(before_unlink >= 4, "before_unlink={before_unlink}");
+    assert!(after_unlink >= 1, "after_unlink={after_unlink}");
+}
+
+/// Issue #3 (CORE-003 R75-5): sweeping a fault across every `FsOps` call of `discard_staged`
+/// shows that every failure before `unlinkat` succeeds leaves the stage file intact
+/// (`!is_committed()`), and every failure after `unlinkat` succeeds is
+/// `CommittedUnverified { durable: false, .. }`.
+#[test]
+fn discard_staged_fault_sweep_separates_pre_and_post_unlink_failures() {
+    let tx = TxId::new("tx3").unwrap();
+    let make = || {
+        let t = tmp();
+        let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+        let staged = stage(
+            &RealFs,
+            &dir,
+            c"t.conf",
+            b"staged\n",
+            &WriteOpts::default(),
+            StageTag::Tx(tx.clone()),
+        )
+        .unwrap();
+        let stage_path = t.path().join(staged.temp_name().to_str().unwrap());
+        (t, stage_path, dir)
+    };
+    let total = {
+        let (_t, _stage_path, dir) = make();
+        let fs = RecFs::default();
+        discard_staged(&fs, &dir, &tx, c"t.conf", OwnerSpec::Preserve).unwrap();
+        fs.calls.borrow().len()
+    };
+    assert!(total >= 4, "suspiciously few calls: {total}");
+    let (mut before_unlink, mut after_unlink) = (0usize, 0usize);
+    for n in 0..total {
+        let (_t, stage_path, dir) = make();
+        let fs = RecFs::default();
+        fs.fail_at.set(Some(n));
+        let result = discard_staged(&fs, &dir, &tx, c"t.conf", OwnerSpec::Preserve);
+        let unlinked = fs.calls.borrow().iter().take(n).any(|c| *c == "unlinkat");
+        let exists = stage_path.exists();
+        match result {
+            Ok(()) => {
+                assert!(unlinked, "call {n}: Ok without unlink");
+                assert!(!exists, "call {n}: Ok with stage file still present");
+            }
+            Err(err) if unlinked => {
+                after_unlink += 1;
+                assert!(err.is_committed(), "call {n}: {err:?}");
+                assert!(
+                    matches!(
+                        &err,
+                        FsError::CommittedUnverified {
+                            path,
+                            durable: false,
+                            source,
+                        } if path == &stage_path && source.op() == Some(FsOp::FsyncDir)
+                    ),
+                    "call {n}: {err:?}"
+                );
+                assert!(
+                    !exists,
+                    "call {n}: post-unlink failure with stage file present"
+                );
+            }
+            Err(err) => {
+                before_unlink += 1;
+                assert!(!err.is_committed(), "call {n}: {err:?}");
+                assert!(
+                    !matches!(err, FsError::CommittedUnverified { .. }),
+                    "call {n}: {err:?}"
+                );
+                assert!(exists, "call {n}: pre-unlink failure lost the stage file");
+                assert_eq!(std::fs::read(&stage_path).unwrap(), b"staged\n");
+            }
+        }
+    }
+    assert!(before_unlink >= 3, "before_unlink={before_unlink}");
+    assert!(after_unlink >= 1, "after_unlink={after_unlink}");
 }
