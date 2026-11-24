@@ -349,11 +349,25 @@ impl fmt::Display for FsError {
             Self::Lock { path, op, source } => {
                 write!(f, "{op}: lock failed on {}: {source}", path.display())
             }
-            Self::CommittedUnverified { path, source, .. } => write!(
-                f,
-                "committed {} but could not verify it: {source}",
-                path.display()
-            ),
+            Self::CommittedUnverified {
+                path,
+                durable,
+                source,
+            } => {
+                if *durable {
+                    write!(
+                        f,
+                        "committed {} on disk, but post-commit verification failed: {source}",
+                        path.display()
+                    )
+                } else {
+                    write!(
+                        f,
+                        "committed {} on disk, but durability is not confirmed: {source}",
+                        path.display()
+                    )
+                }
+            }
             Self::InvalidLockPolicy { attempts, backoff } => write!(
                 f,
                 "lock policy {attempts} x {backoff:?} is outside 1..={MAX_ATTEMPTS} attempts, \

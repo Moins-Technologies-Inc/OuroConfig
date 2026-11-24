@@ -420,7 +420,7 @@ fn remove_fault_sweep_separates_pre_and_post_unlink_failures() {
     assert!(total >= 5, "suspiciously few calls: {total}");
     let (mut before_unlink, mut after_unlink) = (0usize, 0usize);
     for n in 0..total {
-        let (_t, target, dir, expect) = make();
+        let (t, target, dir, expect) = make();
         let fs = RecFs::default();
         fs.fail_at.set(Some(n));
         let result = remove(&fs, &dir, c"t.conf", &expect);
@@ -441,7 +441,9 @@ fn remove_fault_sweep_separates_pre_and_post_unlink_failures() {
                             path,
                             durable: false,
                             source,
-                        } if path == &target && source.op() == Some(FsOp::FsyncDir)
+                        } if path == &target
+                            && source.op() == Some(FsOp::FsyncDir)
+                            && source.path() == Some(t.path())
                     ),
                     "call {n}: {err:?}"
                 );
@@ -494,7 +496,7 @@ fn discard_staged_fault_sweep_separates_pre_and_post_unlink_failures() {
     assert!(total >= 4, "suspiciously few calls: {total}");
     let (mut before_unlink, mut after_unlink) = (0usize, 0usize);
     for n in 0..total {
-        let (_t, stage_path, dir) = make();
+        let (t, stage_path, dir) = make();
         let fs = RecFs::default();
         fs.fail_at.set(Some(n));
         let result = discard_staged(&fs, &dir, &tx, c"t.conf", OwnerSpec::Preserve);
@@ -515,7 +517,9 @@ fn discard_staged_fault_sweep_separates_pre_and_post_unlink_failures() {
                             path,
                             durable: false,
                             source,
-                        } if path == &stage_path && source.op() == Some(FsOp::FsyncDir)
+                        } if path == &stage_path
+                            && source.op() == Some(FsOp::FsyncDir)
+                            && source.path() == Some(t.path())
                     ),
                     "call {n}: {err:?}"
                 );
@@ -620,4 +624,47 @@ fn post_unlink_dir_fsync_wraps_every_errno_and_error_variant() {
             "discard_staged errno {errno}: stage file present"
         );
     }
+}
+
+/// Review Track A F1 / Track B Finding 5: `CommittedUnverified::Display` states that the change
+/// happened on disk and whether its durability is not confirmed.
+#[test]
+fn committed_unverified_display_states_change_and_durability_status() {
+    let t = tmp();
+    let target = t.path().join("t.conf");
+    std::fs::write(&target, "old\n").unwrap();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let fs = RecFs::default();
+    fs.fail_dir_fsync.set(true);
+    let unlinked_err = remove(&fs, &dir, c"t.conf", &Expect::Any).unwrap_err();
+    let unlinked_msg = unlinked_err.to_string();
+    assert!(
+        unlinked_msg.contains("committed") && unlinked_msg.contains("on disk"),
+        "{unlinked_msg}"
+    );
+    assert!(
+        unlinked_msg.contains("durability is not confirmed"),
+        "{unlinked_msg}"
+    );
+    assert!(
+        unlinked_msg.contains(&target.display().to_string()),
+        "{unlinked_msg}"
+    );
+
+    let after = AfterRename {
+        fail_read_after: true,
+        ..AfterRename::default()
+    };
+    let (t2, result) = commit_through(&after, &WriteOpts::default());
+    let durable_err = result.unwrap_err();
+    let durable_msg = durable_err.to_string();
+    assert!(
+        durable_msg.contains("committed") && durable_msg.contains("on disk"),
+        "{durable_msg}"
+    );
+    assert!(durable_msg.contains("verification failed"), "{durable_msg}");
+    assert!(
+        durable_msg.contains(&t2.path().join("t.conf").display().to_string()),
+        "{durable_msg}"
+    );
 }
