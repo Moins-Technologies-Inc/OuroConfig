@@ -20,7 +20,7 @@
 
 mod common;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::Write as _;
 use std::os::fd::AsFd;
@@ -296,4 +296,71 @@ fn a_busy_bad_lock_file_is_retried_after_the_backoff() {
         "two backoffs of 25 ms expected, took {:?}",
         started.elapsed()
     );
+}
+
+/// R4-1 (mutant X08): when another process replaces `.ouro.lock` with a fresh bad file before
+/// every `still_named` check, `Repair::Moved` retries stay within `LockPolicy::attempts()` and
+/// then fail closed with `FsError::Unsafe`.
+#[test]
+fn a_repair_whose_lock_file_moves_every_time_stops_at_the_policy_bound() {
+    let t = tmp();
+    let attempts = 3;
+    let staged = staged(&t, attempts);
+    let lock = put_lock(t.path(), 0o644, b"");
+    let fs = RecFs::default();
+    let dir = t.path().to_path_buf();
+    let seen = Rc::new(Cell::new(0usize));
+    let seen_hook = seen.clone();
+    fs.after_lock_ex(move |_| {
+        let count = seen_hook.get() + 1;
+        seen_hook.set(count);
+        assert!(
+            count <= attempts as usize + 2,
+            "Repair::Moved retried past the policy bound ({count} > {attempts})"
+        );
+        put_lock(&dir, 0o644, b"");
+    });
+    let (path, op, rule) = unsafe_parts(staged.commit(&fs, &Expect::Any));
+    assert_eq!(
+        (path, op, rule),
+        (lock, FsOp::Lock, FsUnsafeRule::OpenToOthers { mode: 0o644 })
+    );
+    assert_eq!(
+        fs.lock_ex_count(),
+        attempts as usize,
+        "one flock per policy attempt"
+    );
+    assert_eq!(seen.get(), attempts as usize);
+    assert!(!t.path().join("a.toml").exists());
+}
+
+/// R4-1 (mutant M25): if a bad `.ouro.lock` is re-planted right after repair unlinks it, the
+/// writer repairs at most once (`repaired = true`) and refuses instead of looping forever.
+#[test]
+fn a_bad_lock_file_replanted_after_repair_is_refused_after_one_unlink() {
+    let t = tmp();
+    let staged = staged(&t, 5);
+    let lock = put_lock(t.path(), 0o644, b"");
+    let fs = RecFs::default();
+    let dir = t.path().to_path_buf();
+    let lock_unlinks = Rc::new(Cell::new(0usize));
+    let unlinks_hook = lock_unlinks.clone();
+    fs.after_unlink(move |name, result| {
+        if name.to_bytes() == USER_LOCK_FILE.as_bytes() && result.is_ok() {
+            let count = unlinks_hook.get() + 1;
+            unlinks_hook.set(count);
+            assert!(
+                count <= 3,
+                "Repair::Done unlinked past the single-repair bound ({count})"
+            );
+            put_lock(&dir, 0o644, b"");
+        }
+    });
+    let (path, op, rule) = unsafe_parts(staged.commit(&fs, &Expect::Any));
+    assert_eq!(
+        (path, op, rule),
+        (lock, FsOp::Lock, FsUnsafeRule::OpenToOthers { mode: 0o644 })
+    );
+    assert_eq!(lock_unlinks.get(), 1, "at most one repair unlink");
+    assert!(!t.path().join("a.toml").exists());
 }

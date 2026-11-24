@@ -20,7 +20,7 @@ mod common;
 
 use std::io::Write as _;
 use std::os::fd::AsFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use common::{RecFs, USER_LOCK_FILE, chmod, mode_of, names, tmp};
@@ -332,5 +332,40 @@ fn a_directory_that_turns_bad_before_its_first_lock_gets_no_lock_file() {
         )
     );
     assert!(!t.path().join(USER_LOCK_FILE).exists(), "lock file created");
+    assert!(!t.path().join("a.toml").exists());
+}
+
+/// Review R4-3 (mutant X11): a FIFO named `.ouro.lock` is not a regular file, so it is refused
+/// with `NotRegularFile` without blocking (`O_NONBLOCK`) and is never unlinked by repair.
+#[test]
+fn a_fifo_lock_file_is_refused_without_blocking_and_kept() {
+    let t = tmp();
+    let lock = t.path().join(USER_LOCK_FILE);
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &lock,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o644),
+        0,
+    )
+    .unwrap();
+    let before = std::fs::symlink_metadata(&lock).unwrap().ino();
+    let dir_path = t.path().to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let dir = Dir::open_user(&RealFs, &dir_path).unwrap();
+        let _ = tx.send(write_a(&dir));
+    });
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("write blocked on a FIFO .ouro.lock"));
+    let (path, op, rule) = unsafe_parts(result);
+    assert_eq!(
+        (path, op, rule),
+        (lock.clone(), FsOp::Lock, FsUnsafeRule::NotRegularFile)
+    );
+    let meta = std::fs::symlink_metadata(&lock).unwrap();
+    assert!(meta.file_type().is_fifo(), "FIFO must be kept");
+    assert_eq!(meta.ino(), before, "FIFO was unlinked or replaced");
     assert!(!t.path().join("a.toml").exists());
 }
