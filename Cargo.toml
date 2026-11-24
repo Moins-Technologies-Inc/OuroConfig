@@ -59,6 +59,10 @@ name = "round1_blockers"
 required-features = ["store"]
 
 [[test]]
+name = "round1_majors"
+required-features = ["store"]
+
+[[test]]
 name = "secret_redaction"
 required-features = ["store"]
 
