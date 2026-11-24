@@ -7,6 +7,7 @@ mod merge;
 mod repair;
 mod resolve;
 mod user;
+mod version;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
