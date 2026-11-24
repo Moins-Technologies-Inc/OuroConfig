@@ -273,7 +273,9 @@ fn b16_store_migration_rejects_duplicate_move_targets() {
 // Kills B21 (BestMatch::consider narrower-span tiebreaker at equal depth) + B-F18 span edges.
 #[test]
 fn b21_and_b_f18_key_path_at_narrower_span_nested_arrays_and_inverted_span() {
-    let raw = "[a]\nx = 1\n[b]\ny = 2\n[a.sub]\nz = 3\n";
+    // Interleaved `[[a]]` causes `Item::ArrayOfTables("a")` (depth 1) to span across `[b]`
+    // (also depth 1), exercising the narrower-span tiebreaker (`width < prev.width`).
+    let raw = "[[a]]\nx = 1\n[b]\ny = 2\n[[a]]\nz = 3\n";
     let doc = toml_edit::Document::parse(raw.to_owned()).unwrap();
     let pos = raw.find("[b]").unwrap();
     assert_eq!(
