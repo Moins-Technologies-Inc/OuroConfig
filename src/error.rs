@@ -441,8 +441,8 @@ pub enum ConfigWarning {
         from: u32,
         /// Target version compiled into the binary.
         to: u32,
-        /// Failure reason.
-        reason: String,
+        /// Typed migration failure (redacted for `sensitive` keys).
+        error: crate::migration::MigrationError,
     },
     /// A layer declares a namespace schema version newer than this binary (`version > S::VERSION`):
     /// known keys are still loaded, and the namespace is marked read-only.

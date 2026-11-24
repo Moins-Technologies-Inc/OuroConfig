@@ -223,7 +223,7 @@ fn load<F: FsOps>(
         return Ok(None);
     };
     let path = display_path(dirs, name);
-    let leaves = parse_leaves(&bytes).map_err(|error| ConfigError::Parse {
+    let (leaves, raw) = parse_leaves(&bytes).map_err(|error| ConfigError::Parse {
         location: Location {
             layer,
             source: path.display().to_string(),
@@ -239,7 +239,7 @@ fn load<F: FsOps>(
         source: Source::File(path),
         leaves,
         file: None,
-        raw: std::str::from_utf8(&bytes).ok().map(str::to_owned),
+        raw: Some(raw),
     }))
 }
 

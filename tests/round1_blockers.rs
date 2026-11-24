@@ -31,10 +31,24 @@ fn reject_weak(v: &str) -> Result<(), FieldErrorKind> {
     }
 }
 
+#[derive(Debug)]
+struct LeakyTransformErr(String);
+
+impl std::fmt::Display for LeakyTransformErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LeakyTransformErr {}
+
 fn mig_fail_sensitive(item: &mut toml_edit::Item) -> Result<(), MigrationError> {
-    Err(MigrationError::Transform {
+    Err(MigrationError::TransformSource {
         key: "api_key".to_owned(),
-        reason: format!("bad {}", item.as_str().unwrap_or("")),
+        source: Arc::new(LeakyTransformErr(format!(
+            "bad {}",
+            item.as_str().unwrap_or("")
+        ))),
     })
 }
 

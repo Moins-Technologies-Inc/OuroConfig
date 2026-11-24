@@ -15,9 +15,10 @@ use ouro_config::{
 
 fn double_int(item: &mut Item) -> Result<(), MigrationError> {
     let Some(n) = item.as_integer() else {
-        return Err(MigrationError::Transform {
+        return Err(MigrationError::UnexpectedType {
             key: "scale".to_owned(),
-            reason: "expected integer".to_owned(),
+            expected: "integer",
+            found: item.type_name(),
         });
     };
     *item = Item::Value(Value::from(n * 2));
@@ -25,9 +26,9 @@ fn double_int(item: &mut Item) -> Result<(), MigrationError> {
 }
 
 fn always_fail(_item: &mut Item) -> Result<(), MigrationError> {
-    Err(MigrationError::Transform {
+    Err(MigrationError::InvalidValue {
         key: "bad".to_owned(),
-        reason: "injected failure".to_owned(),
+        expected: "valid value",
     })
 }
 
@@ -140,7 +141,10 @@ fn apply_migrations_rolls_back_transactional_in_memory_on_error() {
         },
     ];
     let err = apply_migrations(&mut table, 1, 3, &ms).unwrap_err();
-    assert!(matches!(err, MigrationError::Transform { .. }), "{err:?}");
+    assert!(
+        matches!(err, MigrationError::UnexpectedType { .. }),
+        "{err:?}"
+    );
     // Step 1's rename must be completely rolled back!
     assert_eq!(table.get("old_a").and_then(Item::as_str), Some("keep"));
     assert!(table.get("new_a").is_none());

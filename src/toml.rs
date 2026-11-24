@@ -4,12 +4,38 @@ use std::fmt;
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use toml_edit::TableLike;
 pub use toml_edit::{Document, Item, Table, Value};
 
 use crate::key::KeyPath;
+
+/// Internal wrapper preserving [`toml_edit::TomlError`] as an [`std::error::Error::source`]
+/// while formatting its concise one-line message in [`Display`] (invariant I6, A-F4).
+#[derive(Debug)]
+struct SyntaxSource(toml_edit::TomlError);
+
+impl fmt::Display for SyntaxSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.message().trim())
+    }
+}
+
+impl std::error::Error for SyntaxSource {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Format path with optional `:line:col` suffix for [`TomlFileError::Syntax`] (A-F7, B-F18).
+fn format_syntax_location(path: &Path, line: Option<u32>, col: Option<u32>) -> String {
+    match (line, col) {
+        (Some(l), Some(c)) => format!("{}:{l}:{c}", path.display()),
+        _ => path.display().to_string(),
+    }
+}
 
 /// Error returned by [`parse_file`].
 ///
@@ -54,8 +80,8 @@ pub enum TomlFileError {
         /// Byte offset of the first invalid sequence.
         valid_up_to: usize,
     },
-    /// TOML syntax error with optional position.
-    #[error("{path}: {message}")]
+    /// TOML syntax error with optional position and preserved parser source error.
+    #[error("{}: {source}", format_syntax_location(path, *line, *col))]
     Syntax {
         /// File path.
         path: PathBuf,
@@ -65,25 +91,24 @@ pub enum TomlFileError {
         col: Option<u32>,
         /// Byte span in the source text, if known.
         span: Option<Range<usize>>,
-        /// Parser message.
-        message: String,
+        /// Underlying TOML parser error.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
 }
 
-/// A deserialisation error located inside a spanned TOML document.
+/// A deserialisation error located inside a spanned TOML document, preserving the underlying
+/// parser/deserializer error in [`std::error::Error::source`].
 ///
 /// ```
-/// use ouro_config::toml::Located;
-/// let err = Located {
-///     key: None,
-///     line: Some(2),
-///     col: Some(5),
-///     span: Some(10..14),
-///     message: "invalid type".to_owned(),
-/// };
-/// assert!(err.to_string().contains("2:5"));
+/// use std::collections::BTreeMap;
+/// use std::error::Error as _;
+/// let doc = toml_edit::Document::parse("port = \"bad\"\n".to_owned()).unwrap();
+/// let err = ouro_config::toml::from_document::<BTreeMap<String, u16>>(doc).unwrap_err();
+/// assert!(err.to_string().contains("1:"));
+/// assert!(err.source().is_some());
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub struct Located {
     /// Key path recovered by walking the spanned document, if any.
     pub key: Option<KeyPath>,
@@ -93,16 +118,42 @@ pub struct Located {
     pub col: Option<u32>,
     /// Byte span in the document, if known.
     pub span: Option<Range<usize>>,
-    /// One-line deserializer error message.
-    pub message: String,
+    /// Underlying deserializer error (preserved in `Error::source()`).
+    #[source]
+    source: Arc<toml_edit::de::Error>,
 }
+
+impl Located {
+    /// Concise one-line deserializer message borrowed from the underlying error.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        self.source
+            .message()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+    }
+}
+
+impl PartialEq for Located {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.line == other.line
+            && self.col == other.col
+            && self.span == other.span
+            && self.message() == other.message()
+    }
+}
+
+impl Eq for Located {}
 
 impl fmt::Display for Located {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(key) = &self.key {
             write!(f, "{key}: ")?;
         }
-        f.write_str(&self.message)?;
+        f.write_str(self.message())?;
         if let (Some(line), Some(col)) = (self.line, self.col) {
             write!(f, " ({line}:{col})")?;
         }
@@ -110,15 +161,24 @@ impl fmt::Display for Located {
     }
 }
 
-/// Read and parse a TOML file into a spanned [`Document`], reusing `buf` and refusing non-regular
-/// files or files larger than `cap` bytes.
+/// Read and parse a TOML file into a spanned [`toml_edit::Document`], reusing `buf` and refusing
+/// non-regular files or files larger than `cap` bytes.
 ///
-/// ```no_run
-/// use std::path::Path;
+/// # Errors
+///
+/// Returns [`TomlFileError::Io`] on OS read failure, [`TomlFileError::NotRegularFile`] for
+/// directories/FIFOs/sockets/devices, [`TomlFileError::TooLarge`] when the file exceeds `cap`,
+/// [`TomlFileError::InvalidUtf8`] on invalid UTF-8, or [`TomlFileError::Syntax`] on malformed TOML.
+///
+/// ```
 /// use ouro_config::toml::parse_file;
+/// let tmp = tempfile::tempdir()?;
+/// let file = tmp.path().join("demo.toml");
+/// std::fs::write(&file, "enabled = true\n")?;
 /// let mut buf = Vec::new();
-/// let _doc = parse_file(Path::new("config.toml"), 1024 * 1024, &mut buf)?;
-/// # Ok::<(), ouro_config::toml::TomlFileError>(())
+/// let doc = parse_file(&file, 1024 * 1024, &mut buf)?;
+/// assert_eq!(doc.get("enabled").and_then(|v| v.as_bool()), Some(true));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn parse_file(
     path: &Path,
@@ -184,7 +244,7 @@ pub fn parse_file(
             line,
             col,
             span,
-            message: e.message().trim().to_owned(),
+            source: Box::new(SyntaxSource(e)),
         }
     })
 }
@@ -244,8 +304,11 @@ impl BestMatch {
     }
 }
 
-/// Whether `outer` contains `needle`.
+/// Whether `outer` contains `needle` (inverted spans `start > end` are rejected, B-F18).
 fn span_contains(outer: &Range<usize>, needle: &Range<usize>) -> bool {
+    if needle.start > needle.end {
+        return false;
+    }
     if needle.start == needle.end {
         outer.start <= needle.start && needle.start <= outer.end
     } else {
@@ -285,19 +348,26 @@ fn walk_item(item: &Item, path: &KeyPath, needle: &Range<usize>, best: &mut Opti
     }
 }
 
-/// Walk a `Value` recursively (inline tables and arrays).
+/// Walk a `Value` recursively (inline tables, nested arrays, and arrays of inline tables, B-F18).
 fn walk_value(value: &Value, path: &KeyPath, needle: &Range<usize>, best: &mut Option<BestMatch>) {
     BestMatch::consider(best, value.span(), needle, path);
     match value {
         Value::InlineTable(inline) => walk_table(inline, path, needle, best),
         Value::Array(arr) => {
             for (idx, elem) in arr.iter().enumerate() {
-                if let Value::InlineTable(inline) = elem {
-                    let elem_path = path.child(&idx.to_string());
-                    BestMatch::consider(best, elem.span(), needle, &elem_path);
-                    walk_table(inline, &elem_path, needle, best);
-                } else {
-                    BestMatch::consider(best, elem.span(), needle, path);
+                match elem {
+                    Value::InlineTable(inline) => {
+                        let elem_path = path.child(&idx.to_string());
+                        BestMatch::consider(best, elem.span(), needle, &elem_path);
+                        walk_table(inline, &elem_path, needle, best);
+                    }
+                    Value::Array(_) => {
+                        let elem_path = path.child(&idx.to_string());
+                        walk_value(elem, &elem_path, needle, best);
+                    }
+                    _ => {
+                        BestMatch::consider(best, elem.span(), needle, path);
+                    }
                 }
             }
         }
@@ -307,12 +377,12 @@ fn walk_value(value: &Value, path: &KeyPath, needle: &Range<usize>, best: &mut O
 
 /// Recover the deepest [`KeyPath`] in `doc` whose key or value span contains `span`.
 ///
-/// Walks nested tables, dotted keys, inline tables, arrays of tables, and arrays.
+/// Walks nested tables, dotted keys, inline tables, arrays of tables, and nested arrays.
 ///
 /// ```
-/// use ouro_config::toml::{Document, key_path_at};
+/// use ouro_config::toml::key_path_at;
 /// let raw = "[a.b]\nc = 42\n";
-/// let doc = Document::parse(raw.to_owned()).unwrap();
+/// let doc = toml_edit::Document::parse(raw.to_owned()).unwrap();
 /// let pos = raw.find("42").unwrap();
 /// assert_eq!(
 ///     key_path_at(&doc, pos..pos + 2).map(|k| k.to_string()),
@@ -321,19 +391,26 @@ fn walk_value(value: &Value, path: &KeyPath, needle: &Range<usize>, best: &mut O
 /// ```
 #[must_use]
 pub fn key_path_at(doc: &Document<String>, span: Range<usize>) -> Option<KeyPath> {
+    if span.start > span.end {
+        return None;
+    }
     let mut best = None;
     let root = KeyPath::from_segments(Vec::<String>::new());
     walk_table(doc.as_table(), &root, &span, &mut best);
     best.map(|m| m.path)
 }
 
-/// Deserialise `T` from a spanned [`Document`], returning a [`Located`] error with key path and
-/// `line:col` on failure.
+/// Deserialise `T` from a spanned [`toml_edit::Document`], returning a [`Located`] error with key
+/// path, `line:col`, and preserved [`std::error::Error::source`] on failure.
+///
+/// # Errors
+///
+/// Returns [`Located`] when `doc` cannot be deserialised into `T`.
 ///
 /// ```
 /// use std::collections::BTreeMap;
-/// use ouro_config::toml::{Document, from_document};
-/// let doc = Document::parse("port = \"bad\"\n".to_owned()).unwrap();
+/// use ouro_config::toml::from_document;
+/// let doc = toml_edit::Document::parse("port = \"bad\"\n".to_owned()).unwrap();
 /// let err = from_document::<BTreeMap<String, u16>>(doc).unwrap_err();
 /// assert_eq!(err.key.map(|k| k.to_string()), Some("port".to_owned()));
 /// assert_eq!(err.line, Some(1));
@@ -346,24 +423,24 @@ pub fn from_document<T: DeserializeOwned>(doc: Document<String>) -> Result<T, Lo
             .as_ref()
             .map(|s| line_col(&raw, s.start))
             .map_or((None, None), |(l, c)| (Some(l), Some(c)));
-        let key = span.as_ref().and_then(|s| {
-            Document::parse(raw.clone())
-                .ok()
-                .and_then(|spanned| key_path_at(&spanned, s.clone()))
-        });
-        let message = err
-            .message()
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
+        let key = span
+            .as_ref()
+            .and_then(|s| match Document::parse(raw.clone()) {
+                Ok(spanned) => key_path_at(&spanned, s.clone()),
+                Err(reparse) => {
+                    tracing::error!(
+                        span = ?reparse.span(),
+                        "toml.from_document_reparse_failed"
+                    );
+                    None
+                }
+            });
         Located {
             key,
             line,
             col,
             span,
-            message,
+            source: Arc::new(err),
         }
     })
 }

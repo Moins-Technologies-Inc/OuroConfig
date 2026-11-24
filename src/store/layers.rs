@@ -97,14 +97,15 @@ pub(crate) struct SyntaxError {
     pub(crate) col: Option<u32>,
 }
 
-/// Parse `bytes` (UTF-8 TOML) into leaves with positions.
-pub(crate) fn parse_leaves(bytes: &[u8]) -> Result<Vec<Leaf>, SyntaxError> {
+/// Parse `bytes` (UTF-8 TOML) into leaves with positions plus the validated UTF-8 source text.
+pub(crate) fn parse_leaves(bytes: &[u8]) -> Result<(Vec<Leaf>, String), SyntaxError> {
     let text = std::str::from_utf8(bytes).map_err(|e| SyntaxError {
         message: format!("not valid UTF-8 at byte {}", e.valid_up_to()),
         line: None,
         col: None,
     })?;
-    let doc = toml_edit::Document::parse(text.to_owned()).map_err(|e| {
+    let owned = text.to_owned();
+    let doc = toml_edit::Document::parse(owned.clone()).map_err(|e| {
         let (line, col) = e
             .span()
             .map(|s| line_col(text, s.start))
@@ -119,10 +120,10 @@ pub(crate) fn parse_leaves(bytes: &[u8]) -> Result<Vec<Leaf>, SyntaxError> {
     walk(
         doc.as_table(),
         &KeyPath::from_segments(Vec::<String>::new()),
-        Some(text),
+        Some(&owned),
         &mut leaves,
     );
-    Ok(leaves)
+    Ok((leaves, owned))
 }
 
 /// Precomputed newline byte offsets for O(log L) `(line, col)` lookups across a file (I4).

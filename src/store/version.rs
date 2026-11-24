@@ -518,7 +518,7 @@ fn handle_migration_failure(
         namespace,
         from,
         to,
-        reason: err.to_string(),
+        error: err,
     });
     Ok(())
 }

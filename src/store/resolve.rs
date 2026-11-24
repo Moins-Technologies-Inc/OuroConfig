@@ -362,12 +362,22 @@ fn relocate_via_file_view(
         if has_excluded {
             continue;
         }
-        let Ok(doc) = toml_edit::Document::parse(raw.clone()) else {
-            continue;
+        let doc = match toml_edit::Document::parse(raw.clone()) {
+            Ok(doc) => doc,
+            Err(err) => {
+                tracing::warn!(
+                    layer = %input.layer,
+                    namespace = info.namespace,
+                    span = ?err.span(),
+                    "config.relocate_reparse_failed"
+                );
+                continue;
+            }
         };
         if let Some(located) = (info.relocate)(doc) {
             let key = located
                 .key
+                .clone()
                 .unwrap_or_else(|| KeyPath::from_segments(info.namespace.split('.')));
             // Make sure excluding `key` will exclude at least one currently active leaf in this
             // input; otherwise fall back to `culprits()` so the resolution loop always progresses.
@@ -383,7 +393,12 @@ fn relocate_via_file_view(
                     col = ?located.col,
                     "config.relocate_error"
                 );
-                return Some((index, key, located.message, (located.line, located.col)));
+                return Some((
+                    index,
+                    key,
+                    located.message().to_owned(),
+                    (located.line, located.col),
+                ));
             }
         }
     }

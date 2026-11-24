@@ -503,8 +503,8 @@ pub(crate) fn redact_contribution_value(
     value.to_owned()
 }
 
-/// Redact any sensitive-key transform detail inside a [`MigrationError`] before it enters
-/// `ConfigError::Migration` or `ConfigWarning::MigrationFailed`.
+/// Redact any sensitive-key transform detail (including any `#[source]` error chain) inside a
+/// [`MigrationError`] before it enters `ConfigError::Migration` or `ConfigWarning::MigrationFailed`.
 #[must_use]
 pub(crate) fn redact_migration_error(
     err: MigrationError,
@@ -512,15 +512,36 @@ pub(crate) fn redact_migration_error(
     namespace: &str,
 ) -> MigrationError {
     match err {
-        MigrationError::Transform { key, reason } => {
+        MigrationError::TransformSource { key, source } => {
             let full = KeyPath::from_segments(namespace.split('.').chain(key.split('.')));
             if registry_key_touches_secret(registry, &full) {
-                MigrationError::Transform {
-                    key,
-                    reason: format!("migration transform failed for sensitive key ({REDACTED})"),
-                }
+                MigrationError::RedactedTransform { key }
             } else {
-                MigrationError::Transform { key, reason }
+                MigrationError::TransformSource { key, source }
+            }
+        }
+        MigrationError::UnexpectedType {
+            key,
+            expected,
+            found,
+        } => {
+            let full = KeyPath::from_segments(namespace.split('.').chain(key.split('.')));
+            if registry_key_touches_secret(registry, &full) {
+                MigrationError::RedactedTransform { key }
+            } else {
+                MigrationError::UnexpectedType {
+                    key,
+                    expected,
+                    found,
+                }
+            }
+        }
+        MigrationError::InvalidValue { key, expected } => {
+            let full = KeyPath::from_segments(namespace.split('.').chain(key.split('.')));
+            if registry_key_touches_secret(registry, &full) {
+                MigrationError::RedactedTransform { key }
+            } else {
+                MigrationError::InvalidValue { key, expected }
             }
         }
         other => other,

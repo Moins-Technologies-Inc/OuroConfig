@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use toml_edit::{Item, Table, Value};
 
@@ -100,7 +101,7 @@ pub struct Migration {
 /// let err = MigrationError::NoPath { from: 1, to: 3 };
 /// assert!(err.to_string().contains("1"));
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum MigrationError {
     /// No migration chain reaches `to` from `from`.
     #[error("no migration path from version {from} to version {to}")]
@@ -110,7 +111,8 @@ pub enum MigrationError {
         /// Requested target version.
         to: u32,
     },
-    /// A declared migration does not strictly advance the version (`from >= to`).
+    /// A declared migration does not strictly advance the version (`from >= to`) or duplicates an
+    /// existing `(from, to)` edge.
     #[error("invalid migration step {from} => {to}: target version must exceed source")]
     InvalidStep {
         /// Source version.
@@ -126,7 +128,7 @@ pub enum MigrationError {
         /// Supported target version.
         to: u32,
     },
-    /// A rename or move destination key already exists in the table.
+    /// A rename or move destination key already exists in the table (or its parent is non-table).
     #[error("migration target key {target:?} already exists when moving {source_key:?}")]
     Conflict {
         /// Source key being renamed or moved.
@@ -134,15 +136,100 @@ pub enum MigrationError {
         /// Existing destination key.
         target: String,
     },
-    /// A [`MigrationOp::MapValue`] transformation returned an error.
-    #[error("migration transform failed for key {key:?}: {reason}")]
-    Transform {
+    /// A [`MigrationOp::MapValue`] callback encountered a value of the wrong TOML type.
+    #[error("migration transform for key {key:?}: expected {expected}, found {found}")]
+    UnexpectedType {
         /// Key being transformed.
         key: String,
-        /// Human-readable reason (must not contain secret values).
-        reason: String,
+        /// Expected TOML type class.
+        expected: &'static str,
+        /// Observed TOML type class.
+        found: &'static str,
+    },
+    /// A [`MigrationOp::MapValue`] callback rejected a value's domain or format (never quotes the
+    /// raw value).
+    #[error("migration transform for key {key:?}: expected {expected}")]
+    InvalidValue {
+        /// Key being transformed.
+        key: String,
+        /// Static description of the expected format or domain.
+        expected: &'static str,
+    },
+    /// A [`MigrationOp::MapValue`] callback returned an underlying typed error; redacted to
+    /// [`MigrationError::RedactedTransform`] by the store whenever `key` is sensitive.
+    #[error("migration transform failed for key {key:?}: {source}")]
+    TransformSource {
+        /// Key being transformed.
+        key: String,
+        /// Underlying typed error.
+        #[source]
+        source: Arc<dyn std::error::Error + Send + Sync>,
+    },
+    /// Redacted transform failure on a `sensitive` key (never holds a secret value or source).
+    #[error("migration transform failed for sensitive key {key:?} (<redacted>)")]
+    RedactedTransform {
+        /// Sensitive key whose transform failed.
+        key: String,
     },
 }
+
+impl PartialEq for MigrationError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::NoPath { from: a1, to: a2 }, Self::NoPath { from: b1, to: b2 })
+            | (Self::InvalidStep { from: a1, to: a2 }, Self::InvalidStep { from: b1, to: b2 })
+            | (Self::Downgrade { from: a1, to: a2 }, Self::Downgrade { from: b1, to: b2 }) => {
+                a1 == b1 && a2 == b2
+            }
+            (
+                Self::Conflict {
+                    source_key: a1,
+                    target: a2,
+                },
+                Self::Conflict {
+                    source_key: b1,
+                    target: b2,
+                },
+            ) => a1 == b1 && a2 == b2,
+            (
+                Self::UnexpectedType {
+                    key: a1,
+                    expected: a2,
+                    found: a3,
+                },
+                Self::UnexpectedType {
+                    key: b1,
+                    expected: b2,
+                    found: b3,
+                },
+            ) => a1 == b1 && a2 == b2 && a3 == b3,
+            (
+                Self::InvalidValue {
+                    key: a1,
+                    expected: a2,
+                },
+                Self::InvalidValue {
+                    key: b1,
+                    expected: b2,
+                },
+            ) => a1 == b1 && a2 == b2,
+            (
+                Self::TransformSource {
+                    key: a1,
+                    source: a2,
+                },
+                Self::TransformSource {
+                    key: b1,
+                    source: b2,
+                },
+            ) => a1 == b1 && a2.to_string() == b2.to_string(),
+            (Self::RedactedTransform { key: a }, Self::RedactedTransform { key: b }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for MigrationError {}
 
 impl MigrationError {
     /// Static category name of this failure, safe for structured logs (never quotes values).
@@ -152,7 +239,10 @@ impl MigrationError {
             Self::InvalidStep { .. } => "invalid_step",
             Self::Downgrade { .. } => "downgrade",
             Self::Conflict { .. } => "conflict",
-            Self::Transform { .. } => "transform",
+            Self::UnexpectedType { .. } => "unexpected_type",
+            Self::InvalidValue { .. } => "invalid_value",
+            Self::TransformSource { .. } => "transform_source",
+            Self::RedactedTransform { .. } => "redacted_transform",
         }
     }
 }
