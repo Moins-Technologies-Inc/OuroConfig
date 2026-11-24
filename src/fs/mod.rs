@@ -6,7 +6,7 @@
 //! review B-M3); [`Dir::open_beneath`] is for reads and refuses writes. User-trust store writes
 //! use [`Dir::open_user`]. A write is two-phase: [`stage`] then [`Staged::commit`] with an
 //! [`Expect`] precondition checked under the directory's lock, a lock file nobody else can
-//! open (review B-M1). A failure after the rename is [`FsError::CommittedUnverified`].
+//! open (review B-M1). A failure after the rename or unlink is [`FsError::CommittedUnverified`].
 //!
 //! ```
 //! use ouro_config::fs::{Dir, Expect, ModeSpec, RealFs, WriteOpts, atomic_replace};
