@@ -195,12 +195,14 @@ pub(crate) fn resolve(
 ) -> Result<Resolved, ConfigError> {
     let mut read_only_namespaces = BTreeSet::new();
     let mut migrated = BTreeSet::new();
+    let mut rejected = BTreeMap::new();
     prepare_versions(
         registry,
         inputs,
         trust,
         warnings,
         files,
+        &mut rejected,
         &mut read_only_namespaces,
         &mut migrated,
     )?;
@@ -210,7 +212,7 @@ pub(crate) fn resolve(
         trust,
         warnings,
         files,
-        rejected: BTreeMap::new(),
+        rejected,
         excluded: BTreeSet::new(),
     };
     check_unknown(registry, &mut ctx, strict, &read_only_namespaces)?;

@@ -383,12 +383,30 @@ const fn has_non_whitespace(s: &str) -> bool {
     false
 }
 
+/// Whether two ASCII/UTF-8 string slices are byte-equal (usable in `const` context).
+const fn str_eq(a: &str, b: &str) -> bool {
+    let mut ab = a.as_bytes();
+    let mut bb = b.as_bytes();
+    while let ([ca, a_tail @ ..], [cb, b_tail @ ..]) = (ab, bb) {
+        if *ca != *cb {
+            return false;
+        }
+        ab = a_tail;
+        bb = b_tail;
+    }
+    ab.is_empty() && bb.is_empty()
+}
+
 /// Compile-time check of `KeyMeta` invariants emitted by [`crate::section!`].
 #[doc(hidden)]
 pub const fn assert_key_meta_invariants(version: u32, keys: &[KeyMeta]) {
     assert!(version >= 1, "section!: version must be at least 1");
     let mut rest = keys;
     while let [key, tail @ ..] = rest {
+        assert!(
+            !str_eq(key.name, "version"),
+            "section!: field name `version` is reserved for the schema version"
+        );
         assert!(
             has_non_whitespace(key.doc),
             "section!: every key must have a non-empty doc comment"

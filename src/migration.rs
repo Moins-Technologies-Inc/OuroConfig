@@ -1,5 +1,6 @@
 //! Declarative schema migrations (`MigrationOp`, `Migration`, `apply_migrations`, CORE-003).
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use toml_edit::{Item, Table, Value};
@@ -158,6 +159,7 @@ impl MigrationError {
 
 /// An item moved out of its source namespace by [`MigrationOp::Move`].
 pub(crate) struct MovedItem {
+    pub(crate) source_key: &'static str,
     pub(crate) to_namespace: &'static str,
     pub(crate) to: &'static str,
     pub(crate) item: Item,
@@ -167,18 +169,24 @@ pub(crate) struct MovedItem {
 ///
 /// On any error, `table` is rolled back to its exact pre-call contents.
 ///
+/// # Errors
+///
+/// Returns [`MigrationError::InvalidStep`] if any step has `from >= to` or duplicates an existing
+/// `(from, to)` pair, [`MigrationError::Downgrade`] if `from > to`, [`MigrationError::NoPath`] if
+/// no chain reaches `to`, [`MigrationError::Conflict`] if a rename or move collides with an
+/// existing key or scalar parent, or a transform error if a `MapValue` callback fails.
+///
 /// ```
 /// use ouro_config::{Migration, MigrationOp, apply_migrations};
-/// use ouro_config::toml::{Item, Table, Value};
-/// let mut table = Table::new();
-/// table.insert("old", Item::Value(Value::from("ok")));
+/// let mut table = toml_edit::Table::new();
+/// table.insert("old", toml_edit::Item::Value(toml_edit::Value::from("ok")));
 /// let ms = [Migration {
 ///     from: 1,
 ///     to: 2,
 ///     ops: &[MigrationOp::Rename { from: "old", to: "new" }],
 /// }];
 /// apply_migrations(&mut table, 1, 2, &ms)?;
-/// assert_eq!(table.get("new").and_then(Item::as_str), Some("ok"));
+/// assert_eq!(table.get("new").and_then(toml_edit::Item::as_str), Some("ok"));
 /// # Ok::<(), ouro_config::MigrationError>(())
 /// ```
 pub fn apply_migrations(
@@ -208,16 +216,12 @@ pub(crate) fn apply_migrations_with_moves(
     Ok(moved)
 }
 
-/// Core transactional migration loop operating on a cloned working table.
-fn run_migrations(
-    working: &mut Table,
-    from: u32,
-    to: u32,
-    ms: &[Migration],
-    collect_moves: bool,
-) -> Result<Vec<MovedItem>, MigrationError> {
+/// Plan a valid migration chain from `from` to `to` via breadth-first search (shortest number of
+/// steps; never dead-ends on branching graphs like `1=>3, 1=>2, 2=>4`, A-F8 / B-F20).
+fn plan_chain(from: u32, to: u32, ms: &[Migration]) -> Result<Vec<usize>, MigrationError> {
+    let mut seen_edges = BTreeSet::new();
     for step in ms {
-        if step.from >= step.to {
+        if step.from >= step.to || !seen_edges.insert((step.from, step.to)) {
             return Err(MigrationError::InvalidStep {
                 from: step.from,
                 to: step.to,
@@ -231,26 +235,94 @@ fn run_migrations(
         return Ok(Vec::new());
     }
 
-    let mut current = from;
-    let mut moved = Vec::new();
-    while current < to {
-        let Some(step) = ms
-            .iter()
-            .filter(|m| m.from == current && m.to <= to)
-            .max_by_key(|m| m.to)
-        else {
-            return Err(MigrationError::NoPath { from: current, to });
-        };
-        for op in step.ops {
-            apply_op(working, *op, collect_moves, &mut moved)?;
+    let mut queue = VecDeque::new();
+    let mut prev: BTreeMap<u32, (u32, usize)> = BTreeMap::new();
+    queue.push_back(from);
+    while let Some(cur) = queue.pop_front() {
+        if cur == to {
+            break;
         }
-        current = step.to;
+        // Prefer larger target jumps first at the same BFS depth.
+        let mut outgoing: Vec<(usize, u32)> = ms
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.from == cur && m.to <= to)
+            .map(|(idx, m)| (idx, m.to))
+            .collect();
+        outgoing.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (idx, next) in outgoing {
+            if next != from && !prev.contains_key(&next) {
+                prev.insert(next, (cur, idx));
+                queue.push_back(next);
+            }
+        }
+    }
+    if !prev.contains_key(&to) {
+        return Err(MigrationError::NoPath { from, to });
+    }
+    let mut chain = Vec::new();
+    let mut cur = to;
+    while cur != from {
+        let Some(&(parent, idx)) = prev.get(&cur) else {
+            return Err(MigrationError::NoPath { from, to });
+        };
+        chain.push(idx);
+        cur = parent;
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+/// Core transactional migration loop operating on a cloned working table.
+fn run_migrations(
+    working: &mut Table,
+    from: u32,
+    to: u32,
+    ms: &[Migration],
+    collect_moves: bool,
+) -> Result<Vec<MovedItem>, MigrationError> {
+    let chain = plan_chain(from, to, ms)?;
+    if chain.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut moved = Vec::new();
+    for idx in chain {
+        if let Some(step) = ms.get(idx) {
+            for op in step.ops {
+                apply_op(working, *op, collect_moves, &mut moved)?;
+            }
+        }
     }
 
     if working.contains_key("version") {
         working.insert("version", Item::Value(Value::from(i64::from(to))));
     }
     Ok(moved)
+}
+
+/// Shared conflict guard for invariant I3 (B-F8): returns `true` when `segs` already exists in
+/// `table` OR any proper prefix of `segs` is occupied by a non-table value (scalar/array/AoT),
+/// which would otherwise be destroyed by inserting intermediate tables.
+pub(crate) fn has_conflict(table: &Table, segs: &[&str]) -> bool {
+    if get_dotted(table, segs).is_some() {
+        return true;
+    }
+    let Some((first, rest)) = segs.split_first() else {
+        return false;
+    };
+    let Some(mut cur) = table.get(first) else {
+        return false;
+    };
+    for seg in rest {
+        let Some(sub) = cur.as_table_like() else {
+            return true;
+        };
+        let Some(next) = sub.get(seg) else {
+            return false;
+        };
+        cur = next;
+    }
+    true
 }
 
 /// Execute one [`MigrationOp`] on `table`.
@@ -267,7 +339,7 @@ fn apply_op(
             if get_dotted(table, &from_segs).is_none() {
                 return Ok(());
             }
-            if from_segs != to_segs && get_dotted(table, &to_segs).is_some() {
+            if from_segs != to_segs && has_conflict(table, &to_segs) {
                 return Err(MigrationError::Conflict {
                     source_key: from.to_owned(),
                     target: to.to_owned(),
@@ -288,10 +360,11 @@ fn apply_op(
                 return Ok(());
             }
             if collect_moves {
-                if moved
-                    .iter()
-                    .any(|m| m.to_namespace == to_namespace && m.to == to)
-                {
+                let target_path = moved_target_path(to_namespace, to);
+                if moved.iter().any(|m| {
+                    let existing = moved_target_path(m.to_namespace, m.to);
+                    paths_overlap(&existing, &target_path)
+                }) {
                     return Err(MigrationError::Conflict {
                         source_key: from.to_owned(),
                         target: format!("{to_namespace}.{to}"),
@@ -299,6 +372,7 @@ fn apply_op(
                 }
                 if let Some(item) = remove_dotted(table, &from_segs) {
                     moved.push(MovedItem {
+                        source_key: from,
                         to_namespace,
                         to,
                         item,
@@ -310,7 +384,7 @@ fn apply_op(
                     target_segs.extend(to_namespace.split('.'));
                 }
                 target_segs.extend(to.split('.'));
-                if get_dotted(table, &target_segs).is_some() {
+                if has_conflict(table, &target_segs) {
                     return Err(MigrationError::Conflict {
                         source_key: from.to_owned(),
                         target: target_segs.join("."),
@@ -324,7 +398,9 @@ fn apply_op(
         }
         MigrationOp::Remove { key } => {
             let segs: Vec<&str> = key.split('.').collect();
-            let _ = remove_dotted(table, &segs);
+            if remove_dotted(table, &segs).is_none() {
+                tracing::trace!(key, "migration.remove_absent");
+            }
             Ok(())
         }
         MigrationOp::MapValue { key, map } => {
@@ -335,6 +411,21 @@ fn apply_op(
             Ok(())
         }
     }
+}
+
+/// Build the full dotted [`crate::KeyPath`] of a [`MigrationOp::Move`] destination.
+pub(crate) fn moved_target_path(to_namespace: &str, to: &str) -> crate::KeyPath {
+    let mut segs: Vec<String> = Vec::new();
+    if !to_namespace.is_empty() {
+        segs.extend(to_namespace.split('.').map(str::to_owned));
+    }
+    segs.extend(to.split('.').map(str::to_owned));
+    crate::KeyPath::from_segments(segs)
+}
+
+/// Whether two key paths are equal or one is an ancestor of the other (shared conflict check).
+pub(crate) fn paths_overlap(a: &crate::KeyPath, b: &crate::KeyPath) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
 }
 
 /// Look up a dotted path inside `table`.
