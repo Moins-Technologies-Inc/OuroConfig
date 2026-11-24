@@ -35,6 +35,7 @@ assert_eq!(why.winner.map(|w| (w.layer, w.line)), Some((ouro_config::Layer::User
 "#
 )]
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("ouro-config supports Linux only (owner rule Q6)");
@@ -71,6 +72,8 @@ mod key;
 #[cfg(feature = "store")]
 mod macros;
 #[cfg(feature = "store")]
+mod migration;
+#[cfg(feature = "store")]
 mod section;
 #[cfg(feature = "store")]
 mod store;
@@ -86,6 +89,8 @@ pub use key::{
     Contribution, Explanation, KeyMeta, KeyPath, Layer, Rejected, Reload, Source, UiHint,
 };
 #[cfg(feature = "store")]
+pub use migration::{Migration, MigrationError, MigrationOp, apply_migrations};
+#[cfg(feature = "store")]
 pub use section::{AppName, Registry, RegistryBuilder, Section};
 #[cfg(feature = "store")]
 pub use store::{ConfigDirs, OpenOptions, RepairOutcome, RepairPlan, Store, Trust, WritableLayer};
@@ -98,6 +103,10 @@ pub use trust::SystemRoot;
 pub mod __private {
     pub use serde;
     pub use toml_edit;
+
+    pub use crate::section::{
+        SectionInfo, assert_key_meta_invariants, validate_registry_namespaces,
+    };
 
     /// Seal of [`crate::Section`]: implemented by [`crate::section!`] only (R6).
     pub trait Sealed {}

@@ -55,6 +55,10 @@ name = "section"
 required-features = ["store"]
 
 [[test]]
+name = "slice2_macros"
+required-features = ["store"]
+
+[[test]]
 name = "system_trust"
 required-features = ["store"]
 

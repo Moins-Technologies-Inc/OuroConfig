@@ -1,6 +1,7 @@
 //! The [`Section`] trait, the type-erased [`Registry`] and application names ([`AppName`]).
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -9,6 +10,7 @@ use toml_edit::{DocumentMut, Table};
 
 use crate::error::{ConfigError, FieldError};
 use crate::key::KeyMeta;
+use crate::migration::Migration;
 
 /// A typed configuration namespace. Implemented only by [`crate::section!`] (R6): the store is
 /// generic over sections, and the macro is the single place a key, its default and its doc live.
@@ -27,6 +29,9 @@ use crate::key::KeyMeta;
 ///         &[]
 ///     }
 ///     fn validate(&self, _errors: &mut Vec<ouro_config::FieldError>) {}
+///     fn migrations() -> &'static [ouro_config::Migration] {
+///         &[]
+///     }
 /// }
 /// ```
 pub trait Section:
@@ -40,6 +45,8 @@ pub trait Section:
     fn keys() -> &'static [KeyMeta];
     /// Push every rule violation (declared `range`, `check` functions) onto `errors`.
     fn validate(&self, errors: &mut Vec<FieldError>);
+    /// Declarative schema migrations for this namespace.
+    fn migrations() -> &'static [Migration];
 }
 
 /// A deserialised section, type-erased for the registry.
@@ -55,19 +62,28 @@ pub(crate) enum LoadError {
 }
 
 /// Type-erased entry points of one [`Section`].
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub(crate) struct SectionInfo {
+pub struct SectionInfo {
     pub(crate) namespace: &'static str,
+    #[expect(dead_code, reason = "used in migration slice")]
+    pub(crate) version: u32,
     pub(crate) keys: fn() -> &'static [KeyMeta],
+    #[expect(dead_code, reason = "used in migration slice")]
+    pub(crate) migrations: fn() -> &'static [Migration],
     pub(crate) defaults: fn() -> Result<Table, ConfigError>,
     pub(crate) load: fn(&Table) -> Result<Erased, LoadError>,
 }
 
 impl SectionInfo {
-    fn of<S: Section>() -> Self {
+    /// Construct type-erased metadata for section `S` (usable in `const` context for `registry!`).
+    #[must_use]
+    pub const fn of<S: Section>() -> Self {
         Self {
             namespace: S::NAMESPACE,
+            version: S::VERSION,
             keys: S::keys,
+            migrations: S::migrations,
             defaults: defaults_of::<S>,
             load: load_of::<S>,
         }
@@ -108,8 +124,9 @@ fn one_line(err: &toml_edit::de::Error) -> String {
         .to_owned()
 }
 
-/// The sections a binary knows. Built with [`Registry::builder`]; the crate's own namespaces
-/// `layers` ([`crate::LayersConfig`]) and `config` ([`crate::ConfigSection`]) are always present.
+/// The sections a binary knows. Built with [`Registry::builder`] or [`crate::registry!`]; the
+/// crate's own namespaces `layers` ([`crate::LayersConfig`]) and `config`
+/// ([`crate::ConfigSection`]) are always present.
 ///
 /// ```
 /// let registry = ouro_config::Registry::builder().build()?;
@@ -117,7 +134,7 @@ fn one_line(err: &toml_edit::de::Error) -> String {
 /// # Ok::<(), ouro_config::ConfigError>(())
 /// ```
 pub struct Registry {
-    sections: Vec<SectionInfo>,
+    sections: Cow<'static, [SectionInfo]>,
 }
 
 impl Registry {
@@ -129,6 +146,15 @@ impl Registry {
                 SectionInfo::of::<crate::LayersConfig>(),
                 SectionInfo::of::<crate::ConfigSection>(),
             ],
+        }
+    }
+
+    /// Construct a static registry from validated section metadata (used by [`crate::registry!`]).
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn __from_static(sections: &'static [SectionInfo]) -> Self {
+        Self {
+            sections: Cow::Borrowed(sections),
         }
     }
 
@@ -184,27 +210,111 @@ impl RegistryBuilder {
             }
         }
         Ok(Registry {
-            sections: self.sections,
+            sections: Cow::Owned(self.sections),
         })
     }
 }
 
-/// `[a-z][a-z0-9_]*` segments joined by `.`.
-fn valid_namespace(ns: &str) -> bool {
-    ns.split('.').all(|seg| {
-        let mut bytes = seg.bytes();
-        bytes.next().is_some_and(|b| b.is_ascii_lowercase())
-            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    })
+/// `[a-z][a-z0-9_]*` segments joined by `.` (usable in `const` context).
+pub(crate) const fn valid_namespace(ns: &str) -> bool {
+    let bytes = ns.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut rest = bytes;
+    let mut expect_first = true;
+    while let [b, tail @ ..] = rest {
+        if expect_first {
+            if !b.is_ascii_lowercase() {
+                return false;
+            }
+            expect_first = false;
+        } else if *b == b'.' {
+            expect_first = true;
+        } else if !(b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_') {
+            return false;
+        }
+        rest = tail;
+    }
+    !expect_first
 }
 
-/// Whether one namespace equals the other or is a dotted prefix of it.
-fn overlaps(a: &str, b: &str) -> bool {
-    let prefix = |short: &str, long: &str| {
-        long.strip_prefix(short)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-    };
-    prefix(a, b) || prefix(b, a)
+/// Whether `short` equals `long` or is a dotted prefix of `long` (usable in `const` context).
+const fn is_dotted_prefix(short: &[u8], long: &[u8]) -> bool {
+    let mut s = short;
+    let mut l = long;
+    while let ([sb, s_tail @ ..], [lb, l_tail @ ..]) = (s, l) {
+        if *sb != *lb {
+            return false;
+        }
+        s = s_tail;
+        l = l_tail;
+    }
+    if !s.is_empty() {
+        return false;
+    }
+    matches!(l, [] | [b'.', ..])
+}
+
+/// Whether one namespace equals the other or is a dotted prefix of it (usable in `const` context).
+pub(crate) const fn overlaps(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    is_dotted_prefix(ab, bb) || is_dotted_prefix(bb, ab)
+}
+
+/// Compile-time check used by [`crate::registry!`].
+#[doc(hidden)]
+pub const fn validate_registry_namespaces(sections: &[SectionInfo]) {
+    let mut rest = sections;
+    while let [current, tail @ ..] = rest {
+        assert!(
+            valid_namespace(current.namespace),
+            "registry!: invalid configuration namespace (expected [a-z][a-z0-9_]* segments joined by '.')"
+        );
+        let mut check = tail;
+        while let [other, check_tail @ ..] = check {
+            assert!(
+                !overlaps(current.namespace, other.namespace),
+                "registry!: duplicate or overlapping configuration namespace"
+            );
+            check = check_tail;
+        }
+        rest = tail;
+    }
+}
+
+/// Whether `s` contains at least one non-ASCII-whitespace byte.
+const fn has_non_whitespace(s: &str) -> bool {
+    let mut rest = s.as_bytes();
+    while let [b, tail @ ..] = rest {
+        if !b.is_ascii_whitespace() {
+            return true;
+        }
+        rest = tail;
+    }
+    false
+}
+
+/// Compile-time check of `KeyMeta` invariants emitted by [`crate::section!`].
+#[doc(hidden)]
+pub const fn assert_key_meta_invariants(version: u32, keys: &[KeyMeta]) {
+    assert!(version >= 1, "section!: version must be at least 1");
+    let mut rest = keys;
+    while let [key, tail @ ..] = rest {
+        assert!(
+            has_non_whitespace(key.doc),
+            "section!: every key must have a non-empty doc comment"
+        );
+        assert!(
+            has_non_whitespace(key.default),
+            "section!: every key must have a default expression"
+        );
+        if let Some(crate::UiHint::Slider { step: Some(step) }) = key.ui {
+            assert!(step > 0, "section!: slider step must be greater than zero");
+        }
+        rest = tail;
+    }
 }
 
 /// A validated application name (`[a-z][a-z0-9_-]{0,31}`, except the reserved `system` and

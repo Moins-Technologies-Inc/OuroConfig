@@ -246,7 +246,8 @@ pub enum Reload {
 /// Widget hint for generated settings UIs.
 ///
 /// ```
-/// assert_ne!(ouro_config::UiHint::Toggle, ouro_config::UiHint::Text);
+/// use ouro_config::UiHint;
+/// assert_ne!(UiHint::Toggle, UiHint::Slider { step: Some(10) });
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiHint {
@@ -254,8 +255,11 @@ pub enum UiHint {
     Toggle,
     /// One of a fixed set.
     Choice,
-    /// Numeric slider.
-    Slider,
+    /// Numeric slider, with an optional step increment (`ui = slider(step = 10)`).
+    Slider {
+        /// Optional step increment (`None` when declared as plain `ui = slider`).
+        step: Option<u64>,
+    },
     /// Free text.
     Text,
     /// Nested group.
@@ -279,6 +283,11 @@ pub struct KeyMeta {
     pub reload: Reload,
     /// UI hint, if declared.
     pub ui: Option<UiHint>,
+    /// Whether the key is hidden behind an "advanced" section in generated UIs.
+    pub advanced: bool,
+    /// Whether the key holds a secret or secret reference whose value is redacted in logs,
+    /// errors, warnings and default `explain` output.
+    pub sensitive: bool,
 }
 
 impl KeyMeta {
