@@ -8,7 +8,7 @@ mod repair;
 mod resolve;
 mod user;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -154,6 +154,7 @@ pub struct Store {
     sections: BTreeMap<&'static str, Erased>,
     metas: BTreeMap<KeyPath, KeyMeta>,
     files: Vec<LayerFile>,
+    read_only_namespaces: BTreeSet<&'static str>,
 }
 
 impl Store {
@@ -219,6 +220,7 @@ impl Store {
             sections: resolved.sections,
             metas,
             files,
+            read_only_namespaces: BTreeSet::new(),
         };
         Ok((store, warnings))
     }
@@ -269,6 +271,18 @@ impl Store {
     #[must_use]
     pub fn trust(&self) -> Trust {
         self.trust
+    }
+
+    /// Whether `namespace` is read-only because a layer declared a schema version newer than
+    /// this binary (`version > S::VERSION`).
+    #[must_use]
+    pub fn is_namespace_read_only(&self, namespace: &str) -> bool {
+        self.read_only_namespaces.contains(namespace)
+    }
+
+    /// Namespaces marked read-only because a layer declared a newer schema version.
+    pub fn read_only_namespaces(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.read_only_namespaces.iter().copied()
     }
 
     /// Repair a broken User-trust layer file with the real filesystem; see [`Store::repair_with`].

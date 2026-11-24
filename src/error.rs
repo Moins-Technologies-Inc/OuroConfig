@@ -312,6 +312,35 @@ pub enum ConfigError {
     /// Error of the shared atomic writer.
     #[error(transparent)]
     Fs(#[from] crate::fs::FsError),
+    /// A schema migration failed in System trust (fail closed; file untouched).
+    #[error("cannot migrate {namespace} v{from}->v{to} in {location}: {source}")]
+    Migration {
+        /// Namespace being migrated.
+        namespace: &'static str,
+        /// Source version declared in the file.
+        from: u32,
+        /// Target version compiled into the binary.
+        to: u32,
+        /// Where the versioned table came from.
+        location: Location,
+        /// Underlying migration error.
+        #[source]
+        source: Box<crate::migration::MigrationError>,
+        /// Dev-build backtrace.
+        backtrace: DevBacktrace,
+    },
+    /// Attempted to write a namespace whose on-disk schema version is newer than this binary.
+    #[error(
+        "namespace {namespace:?} is version {found}, newer than supported version {supported}; read-only"
+    )]
+    NewerVersion {
+        /// Namespace.
+        namespace: &'static str,
+        /// Version found on disk.
+        found: u32,
+        /// Version supported by this binary.
+        supported: u32,
+    },
     /// Other I/O error (User-trust reads go through `std::fs`).
     #[error("{op} {path}: {source}")]
     Io {
@@ -398,5 +427,35 @@ pub enum ConfigWarning {
         size: u64,
         /// Cap.
         cap: u64,
+    },
+    /// A declarative migration failed in User trust; that namespace fell back to lower layers
+    /// without touching the file on disk.
+    MigrationFailed {
+        /// Layer.
+        layer: Layer,
+        /// File path (or source description).
+        path: PathBuf,
+        /// Namespace that failed to migrate.
+        namespace: &'static str,
+        /// Source version declared in the file.
+        from: u32,
+        /// Target version compiled into the binary.
+        to: u32,
+        /// Failure reason.
+        reason: String,
+    },
+    /// A layer declares a namespace schema version newer than this binary (`version > S::VERSION`):
+    /// known keys are still loaded, and the namespace is marked read-only.
+    NewerVersion {
+        /// Layer.
+        layer: Layer,
+        /// File path (or source description).
+        path: PathBuf,
+        /// Namespace.
+        namespace: &'static str,
+        /// Version found in the layer.
+        found: u32,
+        /// Version supported by this binary.
+        supported: u32,
     },
 }

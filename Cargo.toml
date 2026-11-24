@@ -47,6 +47,10 @@ name = "config_dirs"
 required-features = ["store"]
 
 [[test]]
+name = "migrations"
+required-features = ["store"]
+
+[[test]]
 name = "redaction"
 required-features = ["store"]
 
