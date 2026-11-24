@@ -257,6 +257,16 @@ impl Store {
 
     /// Like [`Store::explain`], with explicit opt-in control over whether `sensitive` values are
     /// revealed (`show_sensitive = true`, used by `ouro config explain --show-sensitive`).
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, KeyPath, OpenOptions, Registry, Store};
+    /// let dirs = ConfigDirs::under(std::path::Path::new("/nonexistent/ouro-doc"));
+    /// let registry = Registry::builder().build()?;
+    /// let (store, _) = Store::open(&OpenOptions::user(ouro_config::app_name!("doc"), dirs), &registry)?;
+    /// let why = store.explain_with(&KeyPath::parse("config.strict")?, true)?;
+    /// assert_eq!(why.value.as_deref(), Some("false"));
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     pub fn explain_with(
         &self,
         key: &KeyPath,
@@ -300,6 +310,17 @@ impl Store {
     /// List effective registered keys, optionally filtered by `prefix` (segment boundary) and
     /// `changed_only` (only keys whose effective value differs from the compiled default).
     /// Values of `sensitive` keys are redacted.
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, KeyPath, OpenOptions, Registry, Store};
+    /// let dirs = ConfigDirs::under(std::path::Path::new("/nonexistent/ouro-doc"));
+    /// let registry = Registry::builder().build()?;
+    /// let (store, _) = Store::open(&OpenOptions::user(ouro_config::app_name!("doc"), dirs), &registry)?;
+    /// let prefix = KeyPath::parse("layers")?;
+    /// assert_eq!(store.list(Some(&prefix), false).count(), 2);
+    /// assert_eq!(store.list(Some(&prefix), true).count(), 0);
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     pub fn list<'a>(
         &'a self,
         prefix: Option<&'a KeyPath>,
@@ -365,12 +386,30 @@ impl Store {
 
     /// Whether `namespace` is read-only because a layer declared a schema version newer than
     /// this binary (`version > S::VERSION`).
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, OpenOptions, Registry, Store};
+    /// let dirs = ConfigDirs::under(std::path::Path::new("/nonexistent/ouro-doc"));
+    /// let registry = Registry::builder().build()?;
+    /// let (store, _) = Store::open(&OpenOptions::user(ouro_config::app_name!("doc"), dirs), &registry)?;
+    /// assert!(!store.is_namespace_read_only("config"));
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     #[must_use]
     pub fn is_namespace_read_only(&self, namespace: &str) -> bool {
         self.read_only_namespaces.contains(namespace)
     }
 
     /// Namespaces marked read-only because a layer declared a newer schema version.
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, OpenOptions, Registry, Store};
+    /// let dirs = ConfigDirs::under(std::path::Path::new("/nonexistent/ouro-doc"));
+    /// let registry = Registry::builder().build()?;
+    /// let (store, _) = Store::open(&OpenOptions::user(ouro_config::app_name!("doc"), dirs), &registry)?;
+    /// assert_eq!(store.read_only_namespaces().count(), 0);
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     pub fn read_only_namespaces(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.read_only_namespaces.iter().copied()
     }

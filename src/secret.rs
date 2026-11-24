@@ -6,6 +6,10 @@ use serde::de::{self, Deserialize, Deserializer, Visitor};
 use serde::ser::{Serialize, Serializer};
 
 /// Replacement string used wherever a `sensitive` key's value would otherwise be formatted.
+///
+/// ```
+/// assert_eq!(ouro_config::REDACTED, "<redacted>");
+/// ```
 pub const REDACTED: &str = "<redacted>";
 
 /// Vault back end referenced by a [`SecretRef`].
