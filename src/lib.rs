@@ -117,7 +117,7 @@ pub mod __private {
     pub use toml_edit;
 
     pub use crate::secret::{
-        HasSecret, SecretProbe, SecretProbeFallback, SecretProbeKnown, redact_field_error_kind,
+        ProbeSentinel, SecretProbe, SecretProbeFallback, SecretSafety, redact_field_error_kind,
     };
     /// Redaction marker used inside `section!` macro expansions (not part of the public API).
     pub const REDACTED: &str = crate::secret::REDACTED;

@@ -385,7 +385,7 @@ pub struct Rejected {
 }
 
 /// Result of [`crate::Store::explain`]: effective value, winner, shadowed and refused values.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Explanation {
     /// Key.
     pub key: KeyPath,
@@ -399,25 +399,6 @@ pub struct Explanation {
     pub rejected: Vec<Rejected>,
     /// Declaration metadata, if the key is registered.
     pub meta: Option<KeyMeta>,
-    /// Whether redaction was active when this explanation was built.
-    pub(crate) redacted: bool,
-}
-
-impl fmt::Debug for Explanation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let meta = self.meta.as_ref().map(|m| RedactedMeta {
-            meta: m,
-            redacted: self.redacted && m.sensitive,
-        });
-        f.debug_struct("Explanation")
-            .field("key", &self.key)
-            .field("value", &self.value)
-            .field("winner", &self.winner)
-            .field("shadowed", &self.shadowed)
-            .field("rejected", &self.rejected)
-            .field("meta", &meta)
-            .finish()
-    }
 }
 
 impl fmt::Display for Explanation {
@@ -442,15 +423,10 @@ impl fmt::Display for Explanation {
             )?;
         }
         if let Some(meta) = &self.meta {
-            let shown_default = if self.redacted && meta.sensitive {
-                crate::secret::REDACTED
-            } else {
-                meta.default
-            };
             writeln!(
                 f,
                 "  type {}, default {}, reload {:?}",
-                meta.type_name, shown_default, meta.reload
+                meta.type_name, meta.default, meta.reload
             )?;
             if let Some(range) = meta.range {
                 writeln!(f, "  range {range}")?;

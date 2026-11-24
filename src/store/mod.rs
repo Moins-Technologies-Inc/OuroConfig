@@ -16,9 +16,7 @@ use std::sync::Arc;
 use crate::error::{ConfigError, ConfigWarning};
 use crate::fs::{FsOps, RealFs};
 use crate::key::{Entry, Explanation, KeyMeta, KeyPath, Layer, Rejected};
-use crate::secret::{
-    key_is_sensitive_or_child, key_touches_secret, redact_contribution_value, redact_item_display,
-};
+use crate::secret::{may_show_key, redact_contribution_value, redact_item_display};
 use crate::section::{AppName, Erased, Registry, Section};
 use crate::trust::SystemRoot;
 use layers::{LayerFile, defaults_input};
@@ -280,7 +278,12 @@ impl Store {
         display: SensitiveDisplay,
     ) -> Result<Explanation, ConfigError> {
         let show_sensitive = display == SensitiveDisplay::Revealed;
-        let meta = self.metas.get(key).copied();
+        let meta = self.metas.get(key).copied().map(|mut m| {
+            if !show_sensitive && m.sensitive {
+                m.default = crate::secret::REDACTED;
+            }
+            m
+        });
         let raw_item = item_at(&self.merged, key);
         let mut rejected = self.rejected.get(key).cloned().unwrap_or_default();
         let mut history: Vec<_> = self
@@ -293,19 +296,18 @@ impl Store {
         }
         let value =
             raw_item.map(|item| redact_item_display(item, key, &self.metas, show_sensitive));
-        let sensitive = key_is_sensitive_or_child(&self.metas, key);
-        let redacted = !show_sensitive && key_touches_secret(&self.metas, key);
+        let may_show = may_show_key(&self.metas, key);
         let mut winner = history.pop();
         history.reverse();
         if let Some(w) = &mut winner {
-            w.value = redact_contribution_value(&w.value, sensitive, show_sensitive);
+            w.value = redact_contribution_value(&w.value, may_show, show_sensitive);
         }
         for shadowed in &mut history {
-            shadowed.value = redact_contribution_value(&shadowed.value, sensitive, show_sensitive);
+            shadowed.value = redact_contribution_value(&shadowed.value, may_show, show_sensitive);
         }
         for item in &mut rejected {
             item.contribution.value =
-                redact_contribution_value(&item.contribution.value, sensitive, show_sensitive);
+                redact_contribution_value(&item.contribution.value, may_show, show_sensitive);
         }
         Ok(Explanation {
             key: key.clone(),
@@ -314,7 +316,6 @@ impl Store {
             shadowed: history,
             rejected,
             meta,
-            redacted,
         })
     }
 

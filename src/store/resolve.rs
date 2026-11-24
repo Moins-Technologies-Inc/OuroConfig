@@ -11,7 +11,8 @@ use crate::DevBacktrace;
 use crate::error::{ConfigError, ConfigWarning, FieldError};
 use crate::key::{KeyPath, Rejected, Source};
 use crate::secret::{
-    redact_deserialize_reason, redact_field_error_kind, registry_key_touches_secret,
+    INVALID_SECRET_REF_MSG, redact_deserialize_reason, redact_field_error_kind, redact_key_path,
+    registry_may_show_key,
 };
 use crate::section::{Erased, LoadError, Registry, SectionInfo};
 
@@ -85,7 +86,10 @@ impl Ctx<'_> {
         kind: Kind,
         override_pos: Option<(Option<u32>, Option<u32>)>,
     ) -> Result<(), ConfigError> {
-        let (kind, reason) = if registry_key_touches_secret(self.registry, key) {
+        let reported_key = redact_key_path(self.registry, key);
+        let must_redact =
+            !registry_may_show_key(self.registry, key) || reason.contains(INVALID_SECRET_REF_MSG);
+        let (kind, reason) = if must_redact {
             redact_refusal(kind, reason)
         } else {
             (kind, reason)
@@ -93,7 +97,7 @@ impl Ctx<'_> {
         let input = self
             .inputs
             .get(index)
-            .ok_or_else(|| defaults_bug(key, &reason))?;
+            .ok_or_else(|| defaults_bug(&reported_key, &reason))?;
         let leaf = input.leaves.iter().find(|l| &l.key == key);
         let (line, col) = match (leaf, override_pos) {
             (Some(l), _) => (l.line, l.col),
@@ -108,32 +112,35 @@ impl Ctx<'_> {
             }
             return Err(match kind {
                 Kind::Unknown => ConfigError::StrictUnknownKey {
-                    key: key.clone(),
+                    key: reported_key,
                     location,
                 },
                 Kind::Deserialize(message) => ConfigError::Deserialize {
-                    key: key.clone(),
+                    key: reported_key,
                     location,
                     message,
                     backtrace: DevBacktrace::capture(),
                 },
-                Kind::Invalid(error) => ConfigError::Validation {
-                    error: Box::new(error),
-                    location,
-                    backtrace: DevBacktrace::capture(),
-                },
+                Kind::Invalid(mut error) => {
+                    error.key = redact_key_path(self.registry, &error.key);
+                    ConfigError::Validation {
+                        error: Box::new(error),
+                        location,
+                        backtrace: DevBacktrace::capture(),
+                    }
+                }
             });
         }
         // The reason quotes the refused value, which may be a secret typed into the wrong
-        // key: the log names the kind of refusal only (review B-m8).
-        tracing::warn!(layer = %input.layer, source = %input.source, key = %key, kind = kind.name(), "config.value_refused");
+        // key: the log names the kind of refusal only (review B-m8, invariant I1(d)).
+        tracing::warn!(layer = %input.layer, source = %input.source, key = %reported_key, kind = kind.name(), "config.value_refused");
         let warning = match &input.source {
             Source::File(path) => ConfigWarning::Broken {
                 layer: input.layer,
                 path: path.clone(),
                 line,
                 col,
-                key: Some(key.clone()),
+                key: Some(reported_key.clone()),
                 reason: reason.clone(),
             },
             Source::Env(name) => ConfigWarning::IgnoredOverride {
@@ -141,14 +148,14 @@ impl Ctx<'_> {
                 reason: reason.clone(),
             },
             Source::Override | Source::Defaults => ConfigWarning::IgnoredOverride {
-                name: key.to_string(),
+                name: reported_key.to_string(),
                 reason: reason.clone(),
             },
         };
         self.warnings.push(warning);
         if let Some(file) = input.file.and_then(|i| self.files.get_mut(i)) {
             file.invalid.push(Refused {
-                key: key.clone(),
+                key: reported_key.clone(),
                 lines: leaf.and_then(|l| l.lines),
                 reason: reason.clone(),
             });
@@ -230,9 +237,9 @@ pub(crate) fn resolve(
                     for error in errors {
                         let blamed = invalid_culprits(&merged, &error.key);
                         if blamed.is_empty() {
-                            let message = if registry_key_touches_secret(ctx.registry, &error.key) {
+                            let message = if !registry_may_show_key(ctx.registry, &error.key) {
                                 let redacted = FieldError {
-                                    key: error.key.clone(),
+                                    key: redact_key_path(ctx.registry, &error.key),
                                     kind: redact_field_error_kind(error.kind),
                                 };
                                 redacted.to_string()
@@ -254,9 +261,14 @@ pub(crate) fn resolve(
                     break;
                 }
                 Err(LoadError::Deserialize(message)) => {
-                    if let Some((input, key, reason, pos)) =
-                        relocate_via_file_view(info, ctx.inputs, &ctx.excluded, &migrated, &merged)
-                    {
+                    if let Some((input, key, reason, pos)) = relocate_via_file_view(
+                        ctx.registry,
+                        info,
+                        ctx.inputs,
+                        &ctx.excluded,
+                        &migrated,
+                        &merged,
+                    ) {
                         ctx.refuse(
                             input,
                             &key,
@@ -331,6 +343,7 @@ fn invalid_culprits(merged: &Merged, key: &KeyPath) -> Vec<(usize, KeyPath)> {
     reason = "internal tuple carrying layer index, key, reason and optional line/col"
 )]
 fn relocate_via_file_view(
+    registry: &Registry,
     info: &SectionInfo,
     inputs: &[LayerInput],
     excluded: &BTreeSet<(usize, KeyPath)>,
@@ -386,9 +399,10 @@ fn relocate_via_file_view(
                     && (l.key == key || l.key.starts_with(&key))
             });
             if will_exclude {
+                let safe_key = redact_key_path(registry, &key);
                 tracing::debug!(
                     layer = %input.layer,
-                    key = %key,
+                    key = %safe_key,
                     line = ?located.line,
                     col = ?located.col,
                     "config.relocate_error"
@@ -433,7 +447,7 @@ fn culprits(
     }
     if candidates.is_empty() {
         let ns_key = KeyPath::from_segments(info.namespace.split('.'));
-        let safe_message = if registry_key_touches_secret(registry, &ns_key) {
+        let safe_message = if !registry_may_show_key(registry, &ns_key) {
             redact_deserialize_reason()
         } else {
             message.to_owned()
@@ -503,12 +517,13 @@ fn check_unknown(
                 )?;
                 continue;
             }
-            let suggestion = suggest(&leaf.key.to_string(), &all);
-            tracing::warn!(layer = %input.layer, source = %input.source, key = %leaf.key, suggestion = ?suggestion, "config.unknown_key");
+            let reported_key = redact_key_path(registry, &leaf.key);
+            let suggestion = suggest(&reported_key.to_string(), &all);
+            tracing::warn!(layer = %input.layer, source = %input.source, key = %reported_key, suggestion = ?suggestion, "config.unknown_key");
             ctx.warnings.push(ConfigWarning::UnknownKey {
                 layer: input.layer,
                 source: input.source.to_string(),
-                key: leaf.key.clone(),
+                key: reported_key,
                 suggestion,
             });
         }

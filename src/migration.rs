@@ -496,10 +496,33 @@ fn apply_op(
         MigrationOp::MapValue { key, map } => {
             let segs: Vec<&str> = key.split('.').collect();
             if let Some(item) = get_dotted_mut(table, &segs) {
-                map(item)?;
+                map(item).map_err(|err| bind_transform_key(err, key))?;
             }
             Ok(())
         }
+    }
+}
+
+/// Bind any transform failure returned by [`MigrationOp::MapValue`] to the declared `op.key`
+/// rather than trusting a callback-supplied key string (invariant I1(c), D1B-F2).
+fn bind_transform_key(err: MigrationError, declared_key: &str) -> MigrationError {
+    let key = declared_key.to_owned();
+    match err {
+        MigrationError::UnexpectedType {
+            expected, found, ..
+        } => MigrationError::UnexpectedType {
+            key,
+            expected,
+            found,
+        },
+        MigrationError::InvalidValue { expected, .. } => {
+            MigrationError::InvalidValue { key, expected }
+        }
+        MigrationError::TransformSource { source, .. } => {
+            MigrationError::TransformSource { key, source }
+        }
+        MigrationError::RedactedTransform { .. } => MigrationError::RedactedTransform { key },
+        other => other,
     }
 }
 

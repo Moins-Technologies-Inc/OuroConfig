@@ -221,10 +221,17 @@ impl<'de, K: KeyEnum, T: Deserialize<'de>> Deserialize<'de> for EnumMap<K, T> {
                     .find(|k| k.name() == raw_key)
                     .ok_or_else(|| {
                         let expected: Vec<&str> = K::ALL.iter().map(|k| k.name()).collect();
-                        de::Error::custom(format!(
-                            "unknown variant `{raw_key}`, expected one of {}",
-                            expected.join(", ")
-                        ))
+                        if crate::secret::is_secret_ref_string(&raw_key) {
+                            de::Error::custom(format!(
+                                "unknown variant (<ref>), expected one of {}",
+                                expected.join(", ")
+                            ))
+                        } else {
+                            de::Error::custom(format!(
+                                "unknown variant `{raw_key}`, expected one of {}",
+                                expected.join(", ")
+                            ))
+                        }
                     })
             }
         }
@@ -257,14 +264,26 @@ impl<'de, K: KeyEnum, T: Deserialize<'de>> Deserialize<'de> for EnumMap<K, T> {
 
 /// Opaque TOML table validated at runtime by its owner (CORE-008 external module settings).
 ///
+/// [`fmt::Debug`] redacts any [`crate::SecretRef`] URI string values and key names (invariant
+/// I1(e)). Note: TOML `Datetime` values round-trip via `toml_edit`'s internal
+/// `$__toml_private_datetime` serde sentinel, so literal 1-entry tables using that reserved key
+/// name are not distinct from TOML datetimes when round-tripped through serde (B2-F13).
+///
 /// ```
 /// use ouro_config::DynamicTable;
 /// let mut table = DynamicTable::new();
 /// table.as_table_mut().insert("enabled", toml_edit::value(true));
 /// assert_eq!(table.len(), 1);
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct DynamicTable(toml_edit::Table);
+
+impl fmt::Debug for DynamicTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe = crate::secret::redact_table_for_debug(&self.0);
+        f.debug_tuple("DynamicTable").field(&safe).finish()
+    }
+}
 
 impl DynamicTable {
     /// Create an empty dynamic table.
@@ -375,7 +394,9 @@ fn value_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::String(x), Value::String(y)) => x.value() == y.value(),
         (Value::Integer(x), Value::Integer(y)) => x.value() == y.value(),
-        (Value::Float(x), Value::Float(y)) => x.value().to_bits() == y.value().to_bits(),
+        (Value::Float(x), Value::Float(y)) => {
+            (x.value().is_nan() && y.value().is_nan()) || x.value().to_bits() == y.value().to_bits()
+        }
         (Value::Boolean(x), Value::Boolean(y)) => x.value() == y.value(),
         (Value::Datetime(x), Value::Datetime(y)) => x.value().to_string() == y.value().to_string(),
         (Value::Array(x), Value::Array(y)) => {

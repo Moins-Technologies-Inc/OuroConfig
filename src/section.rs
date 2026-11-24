@@ -181,17 +181,27 @@ fn relocate_of<S: Section>(doc: toml_edit::Document<String>) -> Option<crate::to
 fn defaults_of<S: Section>() -> Result<Table, ConfigError> {
     toml_edit::ser::to_document(&S::default())
         .map(DocumentMut::into_table)
-        .map_err(|e| ConfigError::Defaults {
-            namespace: S::NAMESPACE,
-            message: e.to_string(),
+        .map_err(|e| {
+            let message = if S::keys().iter().any(|k| k.sensitive) {
+                format!(
+                    "failed to serialise defaults for sensitive section ({})",
+                    crate::secret::REDACTED
+                )
+            } else {
+                crate::toml::sanitize_parser_message(&e.to_string())
+            };
+            ConfigError::Defaults {
+                namespace: S::NAMESPACE,
+                message,
+            }
         })
 }
 
 /// Deserialise and validate `S` from its merged namespace table.
 fn load_of<S: Section>(table: &Table) -> Result<Erased, LoadError> {
     let doc = DocumentMut::from(table.clone());
-    let value: S =
-        toml_edit::de::from_document(doc).map_err(|e| LoadError::Deserialize(one_line(&e)))?;
+    let value: S = toml_edit::de::from_document(doc)
+        .map_err(|e| LoadError::Deserialize(crate::toml::sanitize_parser_message(&one_line(&e))))?;
     let mut errors = Vec::new();
     value.validate(&mut errors);
     if errors.is_empty() {

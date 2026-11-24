@@ -1,26 +1,31 @@
-//! Secret references ([`SecretRef`]) and the shared redaction engine (CORE-003 acceptance 9,
-//! invariant I1).
+//! `SecretRef` validation and shared fail-closed redaction helpers (invariant I1, CORE-003
+//! acceptance 9).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::marker::PhantomData;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, Serializer};
-use toml_edit::{Item, TableLike, Value};
+use toml_edit::{Item, Table, TableLike, Value};
 
 use crate::error::{ConfigError, FieldErrorKind};
-use crate::key::{KeyMeta, KeyPath};
+use crate::key::{KeyMeta, KeyPath, Layer, Reload};
 use crate::migration::MigrationError;
-use crate::section::Registry;
+use crate::section::{AppName, Registry};
+use crate::store::Trust;
 use crate::store::layers::display_item;
 use crate::store::merge::relative_to;
 
-/// Replacement string used wherever a `sensitive` key's value would otherwise be formatted.
+/// Replacement string used wherever a secret or unclassified key's value would otherwise be shown.
 pub(crate) const REDACTED: &str = "<redacted>";
 
-/// Replacement string used for [`SecretRef`] locators in logs, `Debug`/`Display`, and
-/// defense-in-depth value redaction.
+/// Replacement string used for [`SecretRef`] locators in logs, `Debug`/`Display`, and value/key
+/// redaction.
 pub(crate) const REF_REDACTED: &str = "<ref>";
 
 /// Vault back end referenced by a [`SecretRef`].
@@ -43,7 +48,7 @@ impl SecretProvider {
 }
 
 /// Static error message for invalid [`SecretRef`] deserialisation (never quotes rejected input).
-const INVALID_SECRET_REF_MSG: &str = "invalid secret reference: expected a non-empty secret-service:// or bitwarden:// reference without whitespace or control characters";
+pub(crate) const INVALID_SECRET_REF_MSG: &str = "invalid secret reference: expected a non-empty secret-service:// or bitwarden:// reference without whitespace or control characters";
 
 /// A validated reference to a secret stored in Secret Service or Bitwarden.
 ///
@@ -218,59 +223,170 @@ impl<'de> Deserialize<'de> for SecretRef {
     }
 }
 
-// ---- Type-level secret detection (invariant I1: automatic SecretRef redaction) ----
+// ---- Fail-closed compile-time secret classification (private, OQ-4, I1(b), A2-F2) ----
 
-/// Marker trait for types that contain a [`SecretRef`] at any nesting depth (internal).
+/// Internal classification of whether a field type can hold a [`SecretRef`] or opaque secrets.
+///
+/// Any type without a [`SecretSafety`] implementation falls through [`SecretProbeFallback`] to
+/// `true` (**fail closed**). Never part of the public API (OQ-4).
 #[doc(hidden)]
-pub trait HasSecret {
-    /// Whether this type contains a [`SecretRef`].
-    fn has_secret() -> bool;
+pub trait SecretSafety {
+    /// `false` ONLY when the type is positively known not to contain a [`SecretRef`] or opaque
+    /// table; `true` otherwise.
+    fn may_contain_secret() -> bool;
 }
 
-impl HasSecret for SecretRef {
-    fn has_secret() -> bool {
+macro_rules! impl_non_secret {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl SecretSafety for $ty {
+                fn may_contain_secret() -> bool {
+                    false
+                }
+            }
+        )*
+    };
+}
+
+impl_non_secret!(
+    bool,
+    char,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    f32,
+    f64,
+    String,
+    PathBuf,
+    Duration,
+    IpAddr,
+    Ipv4Addr,
+    Ipv6Addr,
+    SocketAddr,
+    SocketAddrV4,
+    SocketAddrV6,
+    KeyPath,
+    AppName,
+    Layer,
+    Reload,
+    Trust,
+);
+
+impl SecretSafety for SecretRef {
+    fn may_contain_secret() -> bool {
         true
     }
 }
 
-impl<T: HasSecret> HasSecret for Option<T> {
-    fn has_secret() -> bool {
-        T::has_secret()
+impl SecretSafety for crate::DynamicTable {
+    fn may_contain_secret() -> bool {
+        true
     }
 }
 
-impl<T: HasSecret> HasSecret for Vec<T> {
-    fn has_secret() -> bool {
-        T::has_secret()
+impl<T: SecretSafety> SecretSafety for Option<T> {
+    fn may_contain_secret() -> bool {
+        T::may_contain_secret()
     }
 }
 
-impl<T: HasSecret> HasSecret for Box<T> {
-    fn has_secret() -> bool {
-        T::has_secret()
+impl<T: SecretSafety> SecretSafety for Box<T> {
+    fn may_contain_secret() -> bool {
+        T::may_contain_secret()
     }
 }
 
-impl<K: crate::KeyEnum, T: HasSecret> HasSecret for crate::EnumMap<K, T> {
-    fn has_secret() -> bool {
-        T::has_secret()
+impl<T: SecretSafety> SecretSafety for Arc<T> {
+    fn may_contain_secret() -> bool {
+        T::may_contain_secret()
     }
 }
 
-impl<K, T: HasSecret> HasSecret for BTreeMap<K, T> {
-    fn has_secret() -> bool {
-        T::has_secret()
+impl<T: SecretSafety> SecretSafety for Vec<T> {
+    fn may_contain_secret() -> bool {
+        T::may_contain_secret()
     }
 }
 
-impl<K, T: HasSecret, S> HasSecret for HashMap<K, T, S> {
-    fn has_secret() -> bool {
-        T::has_secret()
+impl<T: SecretSafety> SecretSafety for VecDeque<T> {
+    fn may_contain_secret() -> bool {
+        T::may_contain_secret()
     }
 }
 
-/// Zero-sized autoref probe used by `section!` and `section_type!` to detect [`SecretRef`]
-/// fields without requiring unrelated user types to implement a trait (internal).
+impl<T: SecretSafety> SecretSafety for BTreeSet<T> {
+    fn may_contain_secret() -> bool {
+        T::may_contain_secret()
+    }
+}
+
+impl<T: SecretSafety, S> SecretSafety for HashSet<T, S> {
+    fn may_contain_secret() -> bool {
+        T::may_contain_secret()
+    }
+}
+
+impl<T: SecretSafety, const N: usize> SecretSafety for [T; N] {
+    fn may_contain_secret() -> bool {
+        T::may_contain_secret()
+    }
+}
+
+impl<A: SecretSafety, B: SecretSafety> SecretSafety for (A, B) {
+    fn may_contain_secret() -> bool {
+        A::may_contain_secret() || B::may_contain_secret()
+    }
+}
+
+impl<A: SecretSafety, B: SecretSafety, C: SecretSafety> SecretSafety for (A, B, C) {
+    fn may_contain_secret() -> bool {
+        A::may_contain_secret() || B::may_contain_secret() || C::may_contain_secret()
+    }
+}
+
+impl<A: SecretSafety, B: SecretSafety, C: SecretSafety, D: SecretSafety> SecretSafety
+    for (A, B, C, D)
+{
+    fn may_contain_secret() -> bool {
+        A::may_contain_secret()
+            || B::may_contain_secret()
+            || C::may_contain_secret()
+            || D::may_contain_secret()
+    }
+}
+
+impl<K: crate::KeyEnum, T: SecretSafety> SecretSafety for crate::EnumMap<K, T> {
+    fn may_contain_secret() -> bool {
+        T::may_contain_secret()
+    }
+}
+
+impl<K: SecretSafety, V: SecretSafety> SecretSafety for BTreeMap<K, V> {
+    fn may_contain_secret() -> bool {
+        K::may_contain_secret() || V::may_contain_secret()
+    }
+}
+
+impl<K: SecretSafety, V: SecretSafety, S> SecretSafety for HashMap<K, V, S> {
+    fn may_contain_secret() -> bool {
+        K::may_contain_secret() || V::may_contain_secret()
+    }
+}
+
+/// Zero-sized autoref probe used by `section!` and `section_type!` (internal).
+///
+/// Types implementing [`SecretSafety`] resolve to the inherent method below; every other type
+/// falls back to [`SecretProbeFallback::may_contain_secret`] which returns `true` (**fail
+/// closed**). Paired with [`ProbeSentinel`] so callers need zero `#[allow(unused_imports)]`.
 #[doc(hidden)]
 pub struct SecretProbe<T: ?Sized>(PhantomData<fn() -> T>);
 
@@ -279,41 +395,137 @@ impl<T: ?Sized> SecretProbe<T> {
     pub const NEW: Self = Self(PhantomData);
 }
 
-/// High-priority autoref dispatch for types implementing [`HasSecret`] (internal).
-#[doc(hidden)]
-pub trait SecretProbeKnown {
-    /// Whether the probed type contains a [`SecretRef`].
-    fn is_secret(&self) -> bool;
-}
-
-impl<T: HasSecret> SecretProbeKnown for &SecretProbe<T> {
-    fn is_secret(&self) -> bool {
-        T::has_secret()
+impl<T: SecretSafety> SecretProbe<T> {
+    /// Inherent high-priority probe for classified types (internal).
+    #[must_use]
+    pub fn may_contain_secret(&self) -> bool {
+        T::may_contain_secret()
     }
 }
 
-/// Fallback autoref dispatch for arbitrary non-secret types (internal).
+/// Fail-closed fallback probe for any unclassified custom type (internal).
 #[doc(hidden)]
 pub trait SecretProbeFallback {
-    /// Always `false` for types without a [`HasSecret`] implementation.
-    fn is_secret(&self) -> bool;
-}
-
-impl<T: ?Sized> SecretProbeFallback for SecretProbe<T> {
-    fn is_secret(&self) -> bool {
-        false
+    /// Always `true` (fail closed) for unclassified types.
+    fn may_contain_secret(&self) -> bool {
+        true
     }
 }
 
-// ---- Shared redaction helpers (single enforcement point for invariant I1) ----
+impl<T: ?Sized> SecretProbeFallback for &SecretProbe<T> {}
 
-/// Whether `s` starts with a [`SecretRef`] URI scheme.
+/// Sentinel whose method call always exercises `SecretProbeFallback`, avoiding any
+/// `unused_imports` warning in macro expansions without `#[allow]` (invariant I10, A2-F2).
+#[doc(hidden)]
+pub struct ProbeSentinel;
+
+impl SecretProbeFallback for ProbeSentinel {}
+
+// ---- Shared fail-closed redaction helpers (single enforcement point for invariant I1) ----
+
+/// Whether `s` parses as a [`SecretRef`] in any form accepted by [`SecretRef::parse`] (I1(b),
+/// B2-F11).
 #[must_use]
-pub(crate) fn is_secret_ref_uri(s: &str) -> bool {
-    s.starts_with("secret-service://") || s.starts_with("bitwarden://")
+pub(crate) fn is_secret_ref_string(s: &str) -> bool {
+    SecretRef::parse(s).is_ok()
 }
 
-/// Redact any value-bearing [`FieldErrorKind`] for a `sensitive` key (shared by
+/// Single fail-closed redaction decision (invariant I1(b)) against `Store`'s key metadata map.
+///
+/// Returns `true` ONLY when `key` is positively known by the schema to be non-sensitive (exact
+/// registered key or child of a registered non-sensitive table key). Every sensitive key,
+/// `DynamicTable`, `SecretRef`, unclassified custom type, unknown key, legacy key, or
+/// newer-version key returns `false` (**fail closed**).
+#[must_use]
+pub(crate) fn may_show_key(metas: &BTreeMap<KeyPath, KeyMeta>, key: &KeyPath) -> bool {
+    if let Some(meta) = metas.get(key) {
+        return !meta.sensitive;
+    }
+    let segs = key.segments();
+    for len in (1..segs.len()).rev() {
+        if let Some(prefix) = segs.get(..len) {
+            let anc = KeyPath::from_segments(prefix.iter().cloned());
+            if let Some(meta) = metas.get(&anc) {
+                return !meta.sensitive;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `key` is a strict ancestor of at least one registered key (e.g. a namespace like
+/// `vault` or dotted parent like `modules` / `modules.wifi`).
+#[must_use]
+fn has_registered_descendant(metas: &BTreeMap<KeyPath, KeyMeta>, key: &KeyPath) -> bool {
+    metas
+        .range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded))
+        .next()
+        .is_some_and(|(k, _)| k.starts_with(key))
+}
+
+/// Single fail-closed redaction decision against [`Registry`] during resolution and migrations
+/// (invariant I1(b)).
+#[must_use]
+pub(crate) fn registry_may_show_key(registry: &Registry, key: &KeyPath) -> bool {
+    let mut matched_ancestor = false;
+    for section in registry.sections() {
+        let ns_path = KeyPath::from_segments(section.namespace.split('.'));
+        if ns_path == *key || ns_path.starts_with(key) {
+            matched_ancestor = true;
+            if (section.keys)().iter().any(|m| m.sensitive) {
+                return false;
+            }
+            continue;
+        }
+        if let Some(rel) = relative_to(key, section.namespace) {
+            return rel
+                .segments()
+                .first()
+                .and_then(|field| (section.keys)().iter().find(|m| m.name == field.as_str()))
+                .is_some_and(|m| !m.sensitive);
+        }
+    }
+    matched_ancestor
+}
+
+/// Clamp or sanitize a [`KeyPath`] before emitting it in any warning, error, or log (invariant
+/// I1(d), B2-F6).
+///
+/// If `key` lies strictly beneath a registered non-showable parent (a `sensitive` map,
+/// `EnumMap<K, SecretRef>`, or `DynamicTable`), returns that registered parent so secret child
+/// key names never leak. Also masks any individual segment parsing as a [`SecretRef`].
+#[must_use]
+pub(crate) fn redact_key_path(registry: &Registry, key: &KeyPath) -> KeyPath {
+    for section in registry.sections() {
+        if let Some(rel) = relative_to(key, section.namespace)
+            && rel.segments().len() > 1
+            && let Some(field) = rel.segments().first()
+        {
+            let parent = KeyPath::from_segments(
+                section
+                    .namespace
+                    .split('.')
+                    .chain(std::iter::once(field.as_str())),
+            );
+            if !registry_may_show_key(registry, &parent) {
+                return parent;
+            }
+        }
+    }
+    if key.segments().iter().any(|s| is_secret_ref_string(s)) {
+        KeyPath::from_segments(key.segments().iter().map(|s| {
+            if is_secret_ref_string(s) {
+                REF_REDACTED.to_owned()
+            } else {
+                s.clone()
+            }
+        }))
+    } else {
+        key.clone()
+    }
+}
+
+/// Redact any value-bearing [`FieldErrorKind`] for a non-showable key (shared by
 /// `section!::validate()`, `resolve::redact_refusal`, and `ConfigError::Defaults`).
 #[doc(hidden)]
 #[must_use]
@@ -330,50 +542,14 @@ pub fn redact_field_error_kind(kind: FieldErrorKind) -> FieldErrorKind {
     }
 }
 
-/// Redacted deserialisation error reason for a `sensitive` key.
+/// Redacted deserialisation error reason for a non-showable key.
 #[must_use]
 pub(crate) fn redact_deserialize_reason() -> String {
     format!("invalid value for sensitive key ({REDACTED})")
 }
 
-/// Whether `key` is a `sensitive` registered key or lies beneath one.
-#[must_use]
-pub(crate) fn key_is_sensitive_or_child(metas: &BTreeMap<KeyPath, KeyMeta>, key: &KeyPath) -> bool {
-    metas
-        .iter()
-        .any(|(k, m)| m.sensitive && (k == key || key.starts_with(k)))
-}
-
-/// Whether `key` is a `sensitive` registered key, lies beneath one, OR is an ancestor (including
-/// a section namespace) containing at least one `sensitive` key.
-#[must_use]
-pub(crate) fn key_touches_secret(metas: &BTreeMap<KeyPath, KeyMeta>, key: &KeyPath) -> bool {
-    metas
-        .iter()
-        .any(|(k, m)| m.sensitive && (k == key || key.starts_with(k) || k.starts_with(key)))
-}
-
-/// Registry-backed version of [`key_touches_secret`], used during resolution and migrations.
-#[must_use]
-pub(crate) fn registry_key_touches_secret(registry: &Registry, key: &KeyPath) -> bool {
-    registry.sections().iter().any(|section| {
-        let ns_path = KeyPath::from_segments(section.namespace.split('.'));
-        if ns_path == *key || ns_path.starts_with(key) {
-            return (section.keys)().iter().any(|m| m.sensitive);
-        }
-        relative_to(key, section.namespace)
-            .and_then(|rel| rel.segments().first().cloned())
-            .is_some_and(|field| {
-                (section.keys)()
-                    .iter()
-                    .any(|m| m.name == field && m.sensitive)
-            })
-    })
-}
-
-/// Format `item` at `key` for display (`Store::explain`, `Store::list`), redacting every
-/// `sensitive` key (leaf, child, or descendant of an ancestor table) and every `SecretRef` URI
-/// string unless `show_sensitive` is `true`.
+/// Format `item` at `key` for display (`Store::explain`, `Store::list`), enforcing invariant I1(b)
+/// and I1(d) unless `show_sensitive` is `true`.
 #[must_use]
 pub(crate) fn redact_item_display(
     item: &Item,
@@ -384,99 +560,159 @@ pub(crate) fn redact_item_display(
     if show_sensitive {
         return display_item(item);
     }
-    if key_is_sensitive_or_child(metas, key) {
+    if has_registered_descendant(metas, key) && item.is_table_like() {
+        let mut cloned = item.clone();
+        redact_ancestor_item(&mut cloned, key, metas);
+        return display_item(&cloned);
+    }
+    if item.as_str().is_some_and(is_secret_ref_string) {
+        return REF_REDACTED.to_owned();
+    }
+    if !may_show_key(metas, key) {
         return REDACTED.to_owned();
     }
     let mut cloned = item.clone();
-    redact_item_in_place(&mut cloned, key, metas);
+    redact_uris_in_item(&mut cloned);
     display_item(&cloned)
 }
 
-/// Recursively redact sensitive descendants and `SecretRef` URI strings inside `item`.
-fn redact_item_in_place(item: &mut Item, path: &KeyPath, metas: &BTreeMap<KeyPath, KeyMeta>) {
-    if key_is_sensitive_or_child(metas, path) {
-        *item = Item::Value(Value::from(REDACTED));
-        return;
-    }
+/// Recursively redact a namespace/ancestor table, preserving visible non-secret registered
+/// siblings while redacting every non-showable key (whole subtable + key names) and every
+/// `SecretRef` URI.
+fn redact_ancestor_item(item: &mut Item, path: &KeyPath, metas: &BTreeMap<KeyPath, KeyMeta>) {
     match item {
-        Item::Value(val) => redact_value_in_place(val, path, metas),
-        Item::Table(table) => redact_table_in_place(table, path, metas),
+        Item::Table(table) => redact_ancestor_table(table, path, metas),
+        Item::Value(Value::InlineTable(inline)) => redact_ancestor_table(inline, path, metas),
+        _ => {
+            if item.as_str().is_some_and(is_secret_ref_string) {
+                *item = Item::Value(Value::from(REF_REDACTED));
+            } else if !may_show_key(metas, path) {
+                *item = Item::Value(Value::from(REDACTED));
+            } else {
+                redact_uris_in_item(item);
+            }
+        }
+    }
+}
+
+fn redact_ancestor_table(
+    table: &mut dyn TableLike,
+    prefix: &KeyPath,
+    metas: &BTreeMap<KeyPath, KeyMeta>,
+) {
+    let keys: Vec<String> = table.iter().map(|(k, _)| k.to_owned()).collect();
+    for name in keys {
+        let child_path = prefix.child(&name);
+        if is_secret_ref_string(&name) {
+            table.remove(&name);
+            table.insert(REF_REDACTED, Item::Value(Value::from(REDACTED)));
+            continue;
+        }
+        if let Some(child_item) = table.get_mut(&name) {
+            if has_registered_descendant(metas, &child_path) && child_item.is_table_like() {
+                redact_ancestor_item(child_item, &child_path, metas);
+            } else if child_item.as_str().is_some_and(is_secret_ref_string) {
+                *child_item = Item::Value(Value::from(REF_REDACTED));
+            } else if !may_show_key(metas, &child_path) {
+                *child_item = Item::Value(Value::from(REDACTED));
+            } else {
+                redact_uris_in_item(child_item);
+            }
+        }
+    }
+}
+
+/// Redact any `SecretRef` URI values and key names inside an otherwise showable item.
+fn redact_uris_in_item(item: &mut Item) {
+    match item {
+        Item::Value(val) => redact_uris_in_value(val),
+        Item::Table(table) => redact_uris_in_table(table),
         Item::ArrayOfTables(aot) => {
-            for (idx, table) in aot.iter_mut().enumerate() {
-                let elem_path = path.child(&idx.to_string());
-                redact_table_in_place(table, &elem_path, metas);
+            for table in aot.iter_mut() {
+                redact_uris_in_table(table);
             }
         }
         Item::None => {}
     }
 }
 
-/// Recursively redact a `TableLike` container in place.
-fn redact_table_in_place(
-    table: &mut dyn TableLike,
-    path: &KeyPath,
-    metas: &BTreeMap<KeyPath, KeyMeta>,
-) {
+fn redact_uris_in_table(table: &mut dyn TableLike) {
     let keys: Vec<String> = table.iter().map(|(k, _)| k.to_owned()).collect();
-    for k in keys {
-        let child_path = path.child(&k);
-        if let Some(child) = table.get_mut(&k) {
-            redact_item_in_place(child, &child_path, metas);
+    for name in keys {
+        if is_secret_ref_string(&name) {
+            if let Some(mut val) = table.remove(&name) {
+                redact_uris_in_item(&mut val);
+                table.insert(REF_REDACTED, val);
+            }
+            continue;
+        }
+        if let Some(child) = table.get_mut(&name) {
+            redact_uris_in_item(child);
         }
     }
 }
 
-/// Recursively redact a [`toml_edit::Value`] in place.
-fn redact_value_in_place(val: &mut Value, path: &KeyPath, metas: &BTreeMap<KeyPath, KeyMeta>) {
-    match val {
+fn redact_uris_in_value(value: &mut Value) {
+    match value {
         Value::String(s) => {
-            if is_secret_ref_uri(s.value()) {
-                *val = Value::from(REF_REDACTED);
+            if is_secret_ref_string(s.value()) {
+                *value = Value::from(REF_REDACTED);
             }
         }
+        Value::InlineTable(inline) => redact_uris_in_table(inline),
         Value::Array(arr) => {
-            for (idx, elem) in arr.iter_mut().enumerate() {
-                let elem_path = path.child(&idx.to_string());
-                redact_value_in_place(elem, &elem_path, metas);
-            }
-        }
-        Value::InlineTable(inline) => {
-            let keys: Vec<String> = inline.iter().map(|(k, _)| k.to_owned()).collect();
-            for k in keys {
-                let child_path = path.child(&k);
-                if key_is_sensitive_or_child(metas, &child_path) {
-                    inline.insert(&k, Value::from(REDACTED));
-                } else if let Some(child) = inline.get_mut(&k) {
-                    redact_value_in_place(child, &child_path, metas);
-                }
+            for elem in arr.iter_mut() {
+                redact_uris_in_value(elem);
             }
         }
         _ => {}
     }
 }
 
-/// Redact a rendered contribution string (used for `winner`, `shadowed`, `rejected` in
-/// `Store::explain`).
+/// Clone a `toml_edit::Table` with every `SecretRef` URI string and key name redacted to `<ref>`
+/// for manual `DynamicTable::Debug` (invariant I1(e), B2-F12).
 #[must_use]
-pub(crate) fn redact_contribution_value(
-    value: &str,
-    sensitive: bool,
-    show_sensitive: bool,
-) -> String {
-    if show_sensitive {
-        return value.to_owned();
-    }
-    if sensitive {
-        return REDACTED.to_owned();
-    }
-    if value.contains("secret-service://") || value.contains("bitwarden://") {
-        return REF_REDACTED.to_owned();
-    }
-    value.to_owned()
+pub(crate) fn redact_table_for_debug(table: &Table) -> Table {
+    let mut cloned = table.clone();
+    redact_uris_in_table(&mut cloned);
+    cloned
 }
 
-/// Redact any sensitive-key transform detail (including any `#[source]` error chain) inside a
-/// [`MigrationError`] before it enters `ConfigError::Migration` or `ConfigWarning::MigrationFailed`.
+/// Redact a stored contribution value string (`winner`, `shadowed`, `rejected`) in
+/// `Store::explain`, using structured TOML value parsing aligned with [`is_secret_ref_string`]
+/// (invariants I1(b), B2-F11).
+#[must_use]
+pub(crate) fn redact_contribution_value(raw: &str, may_show: bool, show_sensitive: bool) -> String {
+    if show_sensitive {
+        return raw.to_owned();
+    }
+    if let Ok(mut val) = raw.trim().parse::<Value>() {
+        if let Value::String(s) = &val
+            && is_secret_ref_string(s.value())
+        {
+            return REF_REDACTED.to_owned();
+        }
+        if !may_show {
+            return REDACTED.to_owned();
+        }
+        redact_uris_in_value(&mut val);
+        return val.to_string().trim().to_owned();
+    }
+    if !may_show {
+        return REDACTED.to_owned();
+    }
+    if is_secret_ref_string(raw.trim().trim_matches('"')) {
+        return REF_REDACTED.to_owned();
+    }
+    raw.to_owned()
+}
+
+/// Redact migration errors by construction (invariant I1(c), B2-F2).
+///
+/// Any `MigrationError::TransformSource` (arbitrary caller error) is unconditionally redacted to
+/// `RedactedTransform` so no secret value or URI can ever leak under an old or new schema.
+/// `UnexpectedType` and `InvalidValue` on non-showable (or legacy pre-rename/pre-move) keys are
+/// also redacted to `RedactedTransform`.
 #[must_use]
 pub(crate) fn redact_migration_error(
     err: MigrationError,
@@ -484,21 +720,14 @@ pub(crate) fn redact_migration_error(
     namespace: &str,
 ) -> MigrationError {
     match err {
-        MigrationError::TransformSource { key, source } => {
-            let full = KeyPath::from_segments(namespace.split('.').chain(key.split('.')));
-            if registry_key_touches_secret(registry, &full) {
-                MigrationError::RedactedTransform { key }
-            } else {
-                MigrationError::TransformSource { key, source }
-            }
-        }
+        MigrationError::TransformSource { key, .. } => MigrationError::RedactedTransform { key },
         MigrationError::UnexpectedType {
             key,
             expected,
             found,
         } => {
             let full = KeyPath::from_segments(namespace.split('.').chain(key.split('.')));
-            if registry_key_touches_secret(registry, &full) {
+            if !registry_may_show_key(registry, &full) {
                 MigrationError::RedactedTransform { key }
             } else {
                 MigrationError::UnexpectedType {
@@ -510,7 +739,7 @@ pub(crate) fn redact_migration_error(
         }
         MigrationError::InvalidValue { key, expected } => {
             let full = KeyPath::from_segments(namespace.split('.').chain(key.split('.')));
-            if registry_key_touches_secret(registry, &full) {
+            if !registry_may_show_key(registry, &full) {
                 MigrationError::RedactedTransform { key }
             } else {
                 MigrationError::InvalidValue { key, expected }

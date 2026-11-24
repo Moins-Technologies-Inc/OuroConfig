@@ -142,7 +142,7 @@ macro_rules! __section_parse {
             fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 let mut debug = f.debug_struct(::core::stringify!($name));
                 $(
-                    if $sens || $crate::__type_has_secret!($fty) {
+                    if $sens || $crate::__type_may_contain_secret!($fty) {
                         debug.field(::core::stringify!($field), &$crate::__private::REDACTED);
                     } else {
                         debug.field(::core::stringify!($field), &self.$field);
@@ -189,7 +189,7 @@ macro_rules! __section_parse {
                                     reload: $crate::__reload!($reload),
                                     ui: $crate::__ui!($($ui)*),
                                     advanced: $adv,
-                                    sensitive: $sens || $crate::__type_has_secret!($fty),
+                                    sensitive: $sens || $crate::__type_may_contain_secret!($fty),
                                 },
                             )*
                         ]
@@ -201,7 +201,7 @@ macro_rules! __section_parse {
                 $(
                     $(
                         if !::core::matches!(self.$field, $range) {
-                            let kind = if $sens || $crate::__type_has_secret!($fty) {
+                            let kind = if $sens || $crate::__type_may_contain_secret!($fty) {
                                 $crate::__private::redact_field_error_kind(
                                     $crate::FieldErrorKind::OutOfRange {
                                         got: ::std::string::String::new(),
@@ -222,8 +222,8 @@ macro_rules! __section_parse {
                         }
                     )?
                     $(
-                        if let ::core::result::Result::Err(kind) = $check(&self.$field) {
-                            let kind = if $sens || $crate::__type_has_secret!($fty) {
+                        if let ::core::result::Result::Err(kind) = ($check)(&self.$field) {
+                            let kind = if $sens || $crate::__type_may_contain_secret!($fty) {
                                 $crate::__private::redact_field_error_kind(kind)
                             } else {
                                 kind
@@ -455,14 +455,15 @@ macro_rules! __section_tail {
     };
 }
 
-/// Evaluate whether `$fty` contains a [`SecretRef`](crate::SecretRef) at any depth (internal).
+/// Evaluate whether `$fty` may contain a [`SecretRef`](crate::SecretRef) or opaque secret
+/// (fail-closed internal probe, zero `#[allow]` attributes; invariant I1(b), I10 / A2-F2).
 #[doc(hidden)]
 #[macro_export]
-macro_rules! __type_has_secret {
+macro_rules! __type_may_contain_secret {
     ($fty:ty) => {{
-        #[allow(unused_imports)]
-        use $crate::__private::{SecretProbe, SecretProbeFallback as _, SecretProbeKnown as _};
-        (&&SecretProbe::<$fty>::NEW).is_secret()
+        use $crate::__private::SecretProbeFallback as _;
+        $crate::__private::ProbeSentinel.may_contain_secret()
+            && (&$crate::__private::SecretProbe::<$fty>::NEW).may_contain_secret()
     }};
 }
 

@@ -326,8 +326,11 @@ fn b2_f3_unmarked_custom_types_and_containers_fail_closed() {
         pub struct FailClosedSec in "fcsec" (version = 1) {
             /// Plain custom struct.
             custom_holder: UnmarkedCustomHolder = UnmarkedCustomHolder::default(), reload = hot;
-            /// Fixed array of Option<SecretRef>.
-            fixed_arr: [Option<SecretRef>; 2] = [None, None], reload = hot;
+            /// Fixed array of SecretRef.
+            fixed_arr: [SecretRef; 2] = [
+                SecretRef::secret_service("def/a").unwrap(),
+                SecretRef::secret_service("def/b").unwrap(),
+            ], reload = hot;
             /// VecDeque of SecretRef.
             deque_refs: VecDeque<SecretRef> = VecDeque::new(), reload = hot;
             /// Tuple containing SecretRef.

@@ -66,7 +66,6 @@ macro_rules! __section_type_emit {
     ) => {
         $(#[doc = $sdoc])*
         #[derive(
-            ::core::fmt::Debug,
             ::core::clone::Clone,
             ::core::cmp::PartialEq,
             $crate::__private::serde::Serialize,
@@ -80,6 +79,20 @@ macro_rules! __section_type_emit {
             )*
         }
 
+        impl ::core::fmt::Debug for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                let mut debug = f.debug_struct(::core::stringify!($name));
+                $(
+                    if $crate::__type_may_contain_secret!($fty) {
+                        debug.field(::core::stringify!($field), &$crate::__private::REDACTED);
+                    } else {
+                        debug.field(::core::stringify!($field), &self.$field);
+                    }
+                )*
+                debug.finish()
+            }
+        }
+
         impl ::core::default::Default for $name {
             fn default() -> Self {
                 Self {
@@ -88,9 +101,9 @@ macro_rules! __section_type_emit {
             }
         }
 
-        impl $crate::__private::HasSecret for $name {
-            fn has_secret() -> bool {
-                false $( || $crate::__type_has_secret!($fty) )*
+        impl $crate::__private::SecretSafety for $name {
+            fn may_contain_secret() -> bool {
+                false $( || $crate::__type_may_contain_secret!($fty) )*
             }
         }
     };
