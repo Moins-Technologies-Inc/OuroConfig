@@ -728,3 +728,68 @@ fn report_migration_failure(
     });
     Ok(())
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "unit tests for verify_layer_conservation invariant I9"
+)]
+mod tests {
+    use super::*;
+    use toml_edit::{Item, Value};
+
+    fn dummy_leaf(path: &str) -> Leaf {
+        Leaf {
+            key: KeyPath::parse(path).unwrap(),
+            item: Item::Value(Value::from(1_i64)),
+            line: Some(1),
+            col: Some(1),
+            lines: Some((1, 1)),
+        }
+    }
+
+    #[test]
+    fn verify_layer_conservation_rejects_overlap_missing_source_and_missing_move() {
+        let staged = vec![StagedMigration {
+            namespace: "ns",
+            from: 1,
+            to: 2,
+            version_leaf: dummy_leaf("ns.version"),
+            orig_keys: vec![KeyPath::parse("ns.keep").unwrap()],
+            removed_or_relocated: vec![KeyPath::parse("ns.old").unwrap()],
+            new_leaves: vec![dummy_leaf("ns.keep")],
+            moved: vec![MovedItem {
+                source_key: "old",
+                to_namespace: "dst",
+                to: "slot",
+                item: Item::Value(Value::from(2_i64)),
+            }],
+        }];
+        let failed = BTreeSet::new();
+        assert!(
+            verify_layer_conservation(
+                &[dummy_leaf("ns.keep"), dummy_leaf("dst.slot")],
+                &staged,
+                &failed
+            )
+            .is_ok()
+        );
+        // 1. Overlapping / duplicate key in candidate layer -> Conflict.
+        assert!(
+            verify_layer_conservation(
+                &[
+                    dummy_leaf("ns.keep"),
+                    dummy_leaf("dst.slot"),
+                    dummy_leaf("dst.slot.sub")
+                ],
+                &staged,
+                &failed,
+            )
+            .is_err()
+        );
+        // 2. Unmodified source key silently dropped -> Conflict.
+        assert!(verify_layer_conservation(&[dummy_leaf("dst.slot")], &staged, &failed).is_err());
+        // 3. Moved item silently dropped -> Conflict.
+        assert!(verify_layer_conservation(&[dummy_leaf("ns.keep")], &staged, &failed).is_err());
+    }
+}
