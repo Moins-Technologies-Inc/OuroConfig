@@ -11,21 +11,97 @@ use toml_edit::{Document, Item, TableLike, Value};
 
 use crate::key::KeyPath;
 
-/// Internal wrapper preserving [`toml_edit::TomlError`] as an [`std::error::Error::source`]
-/// while formatting its concise one-line message in [`Display`] (invariant I6, A-F4).
-#[derive(Debug)]
-struct SyntaxSource(toml_edit::TomlError);
+/// Sanitized boundary wrapper for TOML syntax errors (invariant I1(a), B2-F1).
+///
+/// Drops the third-party `toml_edit::TomlError` buffer at the boundary so neither `Display`,
+/// `Debug`, nor `Error::source()` can ever expose multi-line source excerpts containing secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyntaxSource {
+    message: String,
+}
 
-impl fmt::Display for SyntaxSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0.message().trim())
+impl SyntaxSource {
+    fn from_toml_error(err: &toml_edit::TomlError) -> Self {
+        let first = err
+            .message()
+            .lines()
+            .next()
+            .unwrap_or("TOML syntax error")
+            .trim();
+        Self {
+            message: sanitize_parser_message(first),
+        }
     }
 }
 
-impl std::error::Error for SyntaxSource {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+impl fmt::Display for SyntaxSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
     }
+}
+
+impl std::error::Error for SyntaxSource {}
+
+/// Sanitized boundary wrapper for TOML deserialisation errors (invariant I1(a), B2-F1).
+///
+/// Drops the third-party `toml_edit::de::Error` buffer at the boundary and strips any quoted
+/// raw scalar/string values so `Display`, `Debug`, and `Error::source()` never leak secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeserializeSource {
+    message: String,
+}
+
+impl DeserializeSource {
+    fn from_de_error(err: &toml_edit::de::Error) -> Self {
+        let first = err
+            .message()
+            .lines()
+            .next()
+            .unwrap_or("TOML deserialisation error")
+            .trim();
+        Self {
+            message: sanitize_parser_message(first),
+        }
+    }
+}
+
+impl fmt::Display for DeserializeSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DeserializeSource {}
+
+/// Strip raw scalar/string literals and `SecretRef` URIs from a single-line parser/deserialiser
+/// message at the crate boundary (invariant I1(a)).
+pub(crate) fn sanitize_parser_message(raw: &str) -> String {
+    let contains_real_ref = raw.split_whitespace().any(|tok| {
+        let trimmed =
+            tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ')' | '(' | ';'));
+        crate::secret::SecretRef::parse(trimmed).is_ok()
+    });
+    if contains_real_ref {
+        return "invalid value (<ref>)".to_owned();
+    }
+    if let Some((head, tail)) = raw.split_once(", expected ")
+        && (head.starts_with("invalid type: ") || head.starts_with("invalid value: "))
+    {
+        let cleaned_head = strip_quoted_literal(head);
+        return format!("{cleaned_head}, expected {tail}");
+    }
+    raw.to_owned()
+}
+
+/// Remove a trailing backtick- or double-quoted value literal from a serde `invalid type`/`invalid
+/// value` prefix (e.g. ``invalid type: integer `123` `` -> `invalid type: integer`).
+fn strip_quoted_literal(head: &str) -> &str {
+    for delim in ['`', '"'] {
+        if let Some(pos) = head.find(delim) {
+            return head.get(..pos).unwrap_or(head).trim_end();
+        }
+    }
+    head
 }
 
 /// Format path with optional `:line:col` suffix for [`TomlFileError::Syntax`] (A-F7, B-F18).
@@ -117,21 +193,16 @@ pub struct Located {
     pub col: Option<u32>,
     /// Byte span in the document, if known.
     pub span: Option<Range<usize>>,
-    /// Underlying deserializer error (preserved in `Error::source()`).
+    /// Sanitized deserialiser error (preserved in `Error::source()`, never holds source excerpts).
     #[source]
-    source: Arc<toml_edit::de::Error>,
+    source: Arc<DeserializeSource>,
 }
 
 impl Located {
-    /// Concise one-line deserializer message borrowed from the underlying error.
+    /// Concise one-line sanitized deserialiser message.
     #[must_use]
     pub fn message(&self) -> &str {
-        self.source
-            .message()
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim()
+        &self.source.message
     }
 }
 
@@ -243,7 +314,7 @@ pub fn parse_file(
             line,
             col,
             span,
-            source: Box::new(SyntaxSource(e)),
+            source: Box::new(SyntaxSource::from_toml_error(&e)),
         }
     })
 }
@@ -439,7 +510,7 @@ pub fn from_document<T: DeserializeOwned>(doc: Document<String>) -> Result<T, Lo
             line,
             col,
             span,
-            source: Arc::new(err),
+            source: Arc::new(DeserializeSource::from_de_error(&err)),
         }
     })
 }
