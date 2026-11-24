@@ -3,9 +3,9 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
-use serde::ser::{Serialize, SerializeMap, Serializer};
-use toml_edit::{Item, Table};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
+use toml_edit::{Array, InlineTable, Item, Table, TableLike, Value};
 
 /// An enum whose variants serve as keys of an [`EnumMap`].
 ///
@@ -30,16 +30,24 @@ pub trait KeyEnum: Copy + 'static {
 
 /// Enum-keyed map with every key optional (`render.surfaces`, `theme.*.glass`).
 ///
+/// Entries are kept in [`KeyEnum::ALL`] declaration order, unknown keys are refused during
+/// deserialisation, and [`EnumMap::EMPTY`] is usable as a `const` default in [`crate::section!`].
+///
 /// ```
 /// use ouro_config::{EnumMap, KeyEnum};
-/// #[derive(Clone, Copy)]
-/// enum Role { Bar }
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// enum Role { Bar, Panel }
 /// impl KeyEnum for Role {
-///     const ALL: &'static [Self] = &[Self::Bar];
-///     fn name(self) -> &'static str { "bar" }
+///     const ALL: &'static [Self] = &[Self::Bar, Self::Panel];
+///     fn name(self) -> &'static str {
+///         match self { Self::Bar => "bar", Self::Panel => "panel" }
+///     }
 /// }
-/// let map: EnumMap<Role, u32> = EnumMap::EMPTY;
-/// assert!(map.is_empty());
+/// let mut map: EnumMap<Role, u32> = EnumMap::EMPTY;
+/// map.insert(Role::Panel, 2);
+/// map.insert(Role::Bar, 1);
+/// assert_eq!(map.get(Role::Bar), Some(&1));
+/// assert_eq!(map.iter().map(|(k, _)| k).collect::<Vec<_>>(), [Role::Bar, Role::Panel]);
 /// ```
 pub struct EnumMap<K: KeyEnum, T> {
     entries: Vec<(K, T)>,
@@ -57,28 +65,56 @@ impl<K: KeyEnum, T> EnumMap<K, T> {
         Self::EMPTY
     }
 
+    /// Declaration-order index of `key` in `K::ALL`.
+    fn rank(key: K) -> usize {
+        let name = key.name();
+        K::ALL
+            .iter()
+            .position(|k| k.name() == name)
+            .unwrap_or(usize::MAX)
+    }
+
     /// Look up `key`.
     #[must_use]
-    pub fn get(&self, _key: K) -> Option<&T> {
-        let _ = &self.entries;
-        None
+    pub fn get(&self, key: K) -> Option<&T> {
+        let name = key.name();
+        self.entries
+            .iter()
+            .find(|(k, _)| k.name() == name)
+            .map(|(_, v)| v)
     }
 
     /// Look up `key` mutably.
     #[must_use]
-    pub fn get_mut(&mut self, _key: K) -> Option<&mut T> {
-        let _ = &mut self.entries;
-        None
+    pub fn get_mut(&mut self, key: K) -> Option<&mut T> {
+        let name = key.name();
+        self.entries
+            .iter_mut()
+            .find(|(k, _)| k.name() == name)
+            .map(|(_, v)| v)
     }
 
-    /// Insert `value` for `key`, returning the previous value if present.
-    pub fn insert(&mut self, _key: K, _value: T) -> Option<T> {
+    /// Insert `value` for `key`, maintaining `K::ALL` order, and return any previous value.
+    pub fn insert(&mut self, key: K, value: T) -> Option<T> {
+        let name = key.name();
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k.name() == name) {
+            return Some(std::mem::replace(existing, value));
+        }
+        let target_rank = Self::rank(key);
+        let pos = self
+            .entries
+            .iter()
+            .position(|(k, _)| Self::rank(*k) > target_rank)
+            .unwrap_or(self.entries.len());
+        self.entries.insert(pos, (key, value));
         None
     }
 
     /// Remove `key`, returning its value if present.
-    pub fn remove(&mut self, _key: K) -> Option<T> {
-        None
+    pub fn remove(&mut self, key: K) -> Option<T> {
+        let name = key.name();
+        let pos = self.entries.iter().position(|(k, _)| k.name() == name)?;
+        Some(self.entries.remove(pos).1)
     }
 
     /// Whether `key` has a value.
@@ -101,6 +137,24 @@ impl<K: KeyEnum, T> EnumMap<K, T> {
 
     /// Iterate over `(key, &value)` in `K::ALL` declaration order.
     pub fn iter(&self) -> impl Iterator<Item = (K, &T)> {
+        self.entries.iter().map(|(k, v)| (*k, v))
+    }
+}
+
+impl<K: KeyEnum, T> IntoIterator for EnumMap<K, T> {
+    type Item = (K, T);
+    type IntoIter = std::vec::IntoIter<(K, T)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a, K: KeyEnum, T> IntoIterator for &'a EnumMap<K, T> {
+    type Item = (K, &'a T);
+    type IntoIter = std::iter::Map<std::slice::Iter<'a, (K, T)>, fn(&'a (K, T)) -> (K, &'a T)>;
+
+    fn into_iter(self) -> Self::IntoIter {
         self.entries.iter().map(|(k, v)| (*k, v))
     }
 }
@@ -144,25 +198,46 @@ impl<K: KeyEnum, T: Eq> Eq for EnumMap<K, T> {}
 
 impl<K: KeyEnum, T: Serialize> Serialize for EnumMap<K, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let map = serializer.serialize_map(Some(0))?;
+        let mut map = serializer.serialize_map(Some(self.entries.len()))?;
+        for (k, v) in &self.entries {
+            map.serialize_entry(k.name(), v)?;
+        }
         map.end()
     }
 }
 
 impl<'de, K: KeyEnum, T: Deserialize<'de>> Deserialize<'de> for EnumMap<K, T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct StubVisitor<K, T>(PhantomData<(K, T)>);
-        impl<'de, K: KeyEnum, T: Deserialize<'de>> Visitor<'de> for StubVisitor<K, T> {
+        struct EnumMapVisitor<K, T>(PhantomData<(K, T)>);
+
+        impl<'de, K: KeyEnum, T: Deserialize<'de>> Visitor<'de> for EnumMapVisitor<K, T> {
             type Value = EnumMap<K, T>;
+
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a table")
+                f.write_str("a table keyed by enum variant names")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<String, IgnoredAny>()?.is_some() {}
-                Ok(EnumMap::EMPTY)
+
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+                let mut out = EnumMap::new();
+                while let Some(raw_key) = access.next_key::<String>()? {
+                    let Some(&variant) = K::ALL.iter().find(|k| k.name() == raw_key) else {
+                        let expected: Vec<&str> = K::ALL.iter().map(|k| k.name()).collect();
+                        return Err(de::Error::custom(format!(
+                            "unknown variant `{raw_key}`, expected one of {}",
+                            expected.join(", ")
+                        )));
+                    };
+                    if out.contains_key(variant) {
+                        return Err(de::Error::duplicate_field(variant.name()));
+                    }
+                    let value = access.next_value::<T>()?;
+                    out.insert(variant, value);
+                }
+                Ok(out)
             }
         }
-        deserializer.deserialize_map(StubVisitor(PhantomData))
+
+        deserializer.deserialize_map(EnumMapVisitor(PhantomData))
     }
 }
 
@@ -170,8 +245,9 @@ impl<'de, K: KeyEnum, T: Deserialize<'de>> Deserialize<'de> for EnumMap<K, T> {
 ///
 /// ```
 /// use ouro_config::DynamicTable;
-/// let table = DynamicTable::new();
-/// assert!(table.is_empty());
+/// let mut table = DynamicTable::new();
+/// table.as_table_mut().insert("enabled", ouro_config::__private::toml_edit::value(true));
+/// assert_eq!(table.len(), 1);
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct DynamicTable(pub toml_edit::Table);
@@ -239,31 +315,233 @@ impl From<DynamicTable> for Table {
 }
 
 impl PartialEq for DynamicTable {
-    fn eq(&self, _other: &Self) -> bool {
-        false
+    fn eq(&self, other: &Self) -> bool {
+        table_like_eq(&self.0, &other.0)
+    }
+}
+
+/// Semantic equality on TOML tables, ignoring formatting and trivia.
+fn table_like_eq(a: &dyn TableLike, b: &dyn TableLike) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .all(|(k, va)| b.get(k).is_some_and(|vb| item_eq(va, vb)))
+}
+
+/// Semantic equality on TOML items.
+fn item_eq(a: &Item, b: &Item) -> bool {
+    if let (Some(ta), Some(tb)) = (a.as_table_like(), b.as_table_like()) {
+        return table_like_eq(ta, tb);
+    }
+    match (a, b) {
+        (Item::None, Item::None) => true,
+        (Item::Value(va), Item::Value(vb)) => value_eq(va, vb),
+        (Item::ArrayOfTables(aa), Item::ArrayOfTables(ab)) => {
+            aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(ta, tb)| table_like_eq(ta, tb))
+        }
+        (Item::ArrayOfTables(aa), Item::Value(Value::Array(ab)))
+        | (Item::Value(Value::Array(ab)), Item::ArrayOfTables(aa)) => {
+            aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(ta, vb)| vb.as_inline_table().is_some_and(|tb| table_like_eq(ta, tb)))
+        }
+        _ => false,
+    }
+}
+
+/// Semantic equality on TOML values.
+fn value_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => x.value() == y.value(),
+        (Value::Integer(x), Value::Integer(y)) => x.value() == y.value(),
+        (Value::Float(x), Value::Float(y)) => x.value().to_bits() == y.value().to_bits(),
+        (Value::Boolean(x), Value::Boolean(y)) => x.value() == y.value(),
+        (Value::Datetime(x), Value::Datetime(y)) => x.value().to_string() == y.value().to_string(),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(va, vb)| value_eq(va, vb))
+        }
+        (Value::InlineTable(x), Value::InlineTable(y)) => table_like_eq(x, y),
+        _ => false,
+    }
+}
+
+/// Wrapper for serialising a [`toml_edit::Item`].
+struct SerItem<'a>(&'a Item);
+
+impl Serialize for SerItem<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Item::None => serializer.serialize_unit(),
+            Item::Value(v) => SerValue(v).serialize(serializer),
+            Item::Table(t) => SerTable(t).serialize(serializer),
+            Item::ArrayOfTables(aot) => {
+                let mut seq = serializer.serialize_seq(Some(aot.len()))?;
+                for table in aot.iter() {
+                    seq.serialize_element(&SerTable(table))?;
+                }
+                seq.end()
+            }
+        }
+    }
+}
+
+/// Wrapper for serialising any [`TableLike`].
+struct SerTable<'a>(&'a dyn TableLike);
+
+impl Serialize for SerTable<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in self.0.iter() {
+            map.serialize_entry(k, &SerItem(v))?;
+        }
+        map.end()
+    }
+}
+
+/// Wrapper for serialising a [`toml_edit::Value`].
+struct SerValue<'a>(&'a Value);
+
+impl Serialize for SerValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::String(s) => serializer.serialize_str(s.value()),
+            Value::Integer(i) => serializer.serialize_i64(*i.value()),
+            Value::Float(f) => serializer.serialize_f64(*f.value()),
+            Value::Boolean(b) => serializer.serialize_bool(*b.value()),
+            Value::Datetime(d) => serializer.serialize_str(&d.value().to_string()),
+            Value::Array(arr) => {
+                let mut seq = serializer.serialize_seq(Some(arr.len()))?;
+                for elem in arr.iter() {
+                    seq.serialize_element(&SerValue(elem))?;
+                }
+                seq.end()
+            }
+            Value::InlineTable(inline) => SerTable(inline).serialize(serializer),
+        }
     }
 }
 
 impl Serialize for DynamicTable {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let map = serializer.serialize_map(Some(0))?;
-        map.end()
+        SerTable(&self.0).serialize(serializer)
     }
+}
+
+/// Deserialise any TOML-representable serde value into a [`toml_edit::Item`].
+struct DeItem(Item);
+
+impl<'de> Deserialize<'de> for DeItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ItemVisitor;
+
+        impl<'de> Visitor<'de> for ItemVisitor {
+            type Value = DeItem;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a TOML value or table")
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(DeItem(Item::Value(Value::from(v))))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(DeItem(Item::Value(Value::from(v))))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                let signed = i64::try_from(v)
+                    .map_err(|_| E::custom("integer exceeds TOML signed 64-bit range"))?;
+                Ok(DeItem(Item::Value(Value::from(signed))))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(DeItem(Item::Value(Value::from(v))))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(DeItem(Item::Value(Value::from(v))))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(DeItem(Item::Value(Value::from(v))))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut arr = Array::new();
+                while let Some(elem) = seq.next_element::<DeItem>()? {
+                    let val = item_into_value(elem.0).map_err(de::Error::custom)?;
+                    arr.push(val);
+                }
+                Ok(DeItem(Item::Value(Value::Array(arr))))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut table = Table::new();
+                while let Some((k, v)) = map.next_entry::<String, DeItem>()? {
+                    table.insert(&k, v.0);
+                }
+                Ok(DeItem(Item::Table(table)))
+            }
+        }
+
+        deserializer.deserialize_any(ItemVisitor)
+    }
+}
+
+/// Convert a [`toml_edit::Item`] into a [`toml_edit::Value`] (turning tables into inline tables
+/// when nested inside an array).
+fn item_into_value(item: Item) -> Result<Value, &'static str> {
+    match item {
+        Item::Value(v) => Ok(v),
+        Item::Table(t) => Ok(Value::InlineTable(table_into_inline(t)?)),
+        Item::ArrayOfTables(aot) => {
+            let mut arr = Array::new();
+            for t in aot {
+                arr.push(Value::InlineTable(table_into_inline(t)?));
+            }
+            Ok(Value::Array(arr))
+        }
+        Item::None => Err("cannot represent empty TOML item inside an array"),
+    }
+}
+
+/// Convert a [`Table`] into an [`InlineTable`] recursively.
+fn table_into_inline(table: Table) -> Result<InlineTable, &'static str> {
+    let mut inline = InlineTable::new();
+    for (k, v) in table {
+        inline.insert(&k, item_into_value(v)?);
+    }
+    Ok(inline)
 }
 
 impl<'de> Deserialize<'de> for DynamicTable {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct StubTable;
-        impl<'de> Visitor<'de> for StubTable {
+        struct TableVisitor;
+
+        impl<'de> Visitor<'de> for TableVisitor {
             type Value = DynamicTable;
+
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a table")
+                f.write_str("a TOML table")
             }
+
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<String, de::IgnoredAny>()?.is_some() {}
-                Ok(DynamicTable::new())
+                let mut table = Table::new();
+                while let Some((k, v)) = map.next_entry::<String, DeItem>()? {
+                    table.insert(&k, v.0);
+                }
+                Ok(DynamicTable(table))
             }
         }
-        deserializer.deserialize_map(StubTable)
+
+        deserializer.deserialize_map(TableVisitor)
     }
 }
