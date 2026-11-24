@@ -83,6 +83,9 @@ pub fn names(dir: &Path) -> Vec<String> {
 /// A hook of [`RecFs::after_flock_ex`].
 pub type FlockHook = Box<dyn FnMut(&io::Result<()>)>;
 
+/// A hook of [`RecFs::after_unlinkat`].
+pub type UnlinkHook = Box<dyn FnMut(&CStr, &io::Result<()>)>;
+
 /// `FsOps` wrapper over `RealFs` that records every call and can inject failures.
 #[derive(Default)]
 pub struct RecFs {
@@ -107,6 +110,10 @@ pub struct RecFs {
     /// deterministic stand-in for another process acting between that `flock` and the
     /// writer's next call (review R3-2, R3-3, R3-6). Set it with [`RecFs::after_lock_ex`].
     pub after_flock_ex: RefCell<Option<FlockHook>>,
+    /// Run after every `unlinkat`, with the entry name and its result, before it is returned: a
+    /// deterministic stand-in for another process acting right after an unlink (review R4-1). Set
+    /// it with [`RecFs::after_unlink`].
+    pub after_unlinkat: RefCell<Option<UnlinkHook>>,
     /// Report this `(uid, gid)` from `fstatat_nofollow` for this name.
     pub fake_ids: RefCell<Option<(CString, u32, u32)>>,
     /// Every `fchown` request, as `(uid, gid)`.
@@ -148,6 +155,12 @@ impl RecFs {
     /// result (the real `flock` has already happened).
     pub fn after_lock_ex(&self, hook: impl FnMut(&io::Result<()>) + 'static) {
         *self.after_flock_ex.borrow_mut() = Some(Box::new(hook));
+    }
+
+    /// Run `hook` after every later `unlinkat` through this fake, with the name and its result
+    /// (the real `unlinkat` has already happened).
+    pub fn after_unlink(&self, hook: impl FnMut(&CStr, &io::Result<()>) + 'static) {
+        *self.after_unlinkat.borrow_mut() = Some(Box::new(hook));
     }
 
     /// Run `act` once, after the next `flock(LOCK_EX | LOCK_NB)` through this fake.
@@ -270,7 +283,16 @@ impl FsOps for RecFs {
     }
     fn unlinkat(&self, dir: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
         self.enter("unlinkat")?;
-        RealFs.unlinkat(dir, name)
+        let result = RealFs.unlinkat(dir, name);
+        let hook = self.after_unlinkat.borrow_mut().take();
+        if let Some(mut hook) = hook {
+            hook(name, &result);
+            let mut slot = self.after_unlinkat.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        }
+        result
     }
     fn read_to_end(&self, fd: BorrowedFd<'_>, buf: &mut Vec<u8>, cap: u64) -> io::Result<()> {
         self.enter("read_to_end")?;
