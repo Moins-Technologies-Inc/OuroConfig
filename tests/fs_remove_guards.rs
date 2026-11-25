@@ -9,6 +9,7 @@
 
 mod common;
 
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 
 use common::{RecFs, chmod, my_gid, my_uid, tmp};
@@ -274,6 +275,165 @@ fn discard_staged_preserve_refuses_foreign_owner() {
     let fs = RecFs::default();
     *fs.fake_ids.borrow_mut() = Some((stage_name, my_uid(t.path()) + 1, my_gid(t.path())));
     let err = discard_staged(&fs, &dir, &tx, c"a.toml", OwnerSpec::Preserve).unwrap_err();
+    assert!(!err.is_committed(), "{err:?}");
+    assert!(
+        matches!(
+            &err,
+            FsError::Unsafe {
+                path,
+                op: FsOp::Unlink,
+                rule: FsUnsafeRule::OwnerMismatch,
+            } if path == &stage_path
+        ),
+        "{err:?}"
+    );
+    assert!(stage_path.exists());
+}
+
+/// Review Delta NF3 (mutant D11): a non-regular FIFO entry is refused with `NotRegularFile`
+/// naming the exact target/stage `path` (`!is_committed()`) and kept on disk in both `remove`
+/// and `discard_staged`.
+#[test]
+fn remove_and_discard_staged_refuse_a_fifo_with_exact_path() {
+    let t = tmp();
+    let target_fifo = t.path().join("pipe.conf");
+    let stage_fifo = t.path().join(".a.toml.ouro-tx1.stage");
+    for p in [&target_fifo, &stage_fifo] {
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            p,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+    }
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+
+    let err = remove(&RealFs, &dir, c"pipe.conf", &Expect::Any).unwrap_err();
+    assert!(!err.is_committed(), "{err:?}");
+    assert!(
+        matches!(
+            &err,
+            FsError::Unsafe {
+                path,
+                op: FsOp::Unlink,
+                rule: FsUnsafeRule::NotRegularFile,
+            } if path == &target_fifo
+        ),
+        "{err:?}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&target_fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
+
+    let tx = TxId::new("tx1").unwrap();
+    let err = discard_staged(&RealFs, &dir, &tx, c"a.toml", OwnerSpec::Preserve).unwrap_err();
+    assert!(!err.is_committed(), "{err:?}");
+    assert!(
+        matches!(
+            &err,
+            FsError::Unsafe {
+                path,
+                op: FsOp::Unlink,
+                rule: FsUnsafeRule::NotRegularFile,
+            } if path == &stage_fifo
+        ),
+        "{err:?}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&stage_fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
+}
+
+/// Review Delta NF3 (mutant D16): `check_user_dir` refuses `euid == 0` (`RootUserDir`) even on an
+/// already-opened `DirTrust::User` handle, in both `remove` and `discard_staged`, without creating
+/// `.ouro.lock` or touching files on disk.
+#[test]
+fn check_user_dir_refuses_root_on_open_user_handle() {
+    let t = tmp();
+    let target = t.path().join("a.toml");
+    std::fs::write(&target, "keep\n").unwrap();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let tx = TxId::new("tx1").unwrap();
+    let staged = stage(
+        &RealFs,
+        &dir,
+        c"b.toml",
+        b"staged\n",
+        &WriteOpts::default(),
+        StageTag::Tx(tx.clone()),
+    )
+    .unwrap();
+    let stage_path = t.path().join(staged.temp_name().to_str().unwrap());
+    drop(staged);
+
+    let fs = RecFs::default();
+    fs.fake_euid.set(Some(0));
+
+    let err = remove(&fs, &dir, c"a.toml", &Expect::Any).unwrap_err();
+    assert!(!err.is_committed(), "{err:?}");
+    assert!(
+        matches!(
+            &err,
+            FsError::Unsafe {
+                path,
+                op: FsOp::Unlink,
+                rule: FsUnsafeRule::RootUserDir,
+            } if path == t.path()
+        ),
+        "{err:?}"
+    );
+    assert!(target.exists());
+    assert!(!t.path().join(".ouro.lock").exists());
+
+    let err = discard_staged(&fs, &dir, &tx, c"b.toml", OwnerSpec::Preserve).unwrap_err();
+    assert!(!err.is_committed(), "{err:?}");
+    assert!(
+        matches!(
+            &err,
+            FsError::Unsafe {
+                path,
+                op: FsOp::Unlink,
+                rule: FsUnsafeRule::RootUserDir,
+            } if path == t.path()
+        ),
+        "{err:?}"
+    );
+    assert!(stage_path.exists());
+    assert!(!t.path().join(".ouro.lock").exists());
+}
+
+/// Review Delta NF3 (mutant D18): `discard_staged` with `OwnerSpec::Exact` refuses a `gid`
+/// mismatch even when `uid` matches (`OwnerMismatch` naming the stage file, `!is_committed()`).
+#[test]
+fn discard_staged_exact_owner_refuses_gid_mismatch() {
+    let t = tmp();
+    let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+    let tx = TxId::new("tx1").unwrap();
+    let staged = stage(
+        &RealFs,
+        &dir,
+        c"a.toml",
+        b"x",
+        &WriteOpts::default(),
+        StageTag::Tx(tx.clone()),
+    )
+    .unwrap();
+    let stage_path = t.path().join(staged.temp_name().to_str().unwrap());
+    drop(staged);
+
+    let owner = OwnerSpec::Exact {
+        uid: my_uid(t.path()),
+        gid: my_gid(t.path()) + 1,
+    };
+    let err = discard_staged(&RealFs, &dir, &tx, c"a.toml", owner).unwrap_err();
     assert!(!err.is_committed(), "{err:?}");
     assert!(
         matches!(
