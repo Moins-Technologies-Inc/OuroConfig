@@ -10,12 +10,12 @@
 mod common;
 
 use std::os::unix::fs::FileTypeExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use common::{RecFs, chmod, my_gid, my_uid, tmp};
+use common::{RecFs, chmod, my_gid, my_uid, precreate_lock_dir, tmp};
 use ouro_config::fs::{
-    Dir, Expect, Fingerprint, FsError, FsOp, FsUnsafeRule, OwnerSpec, RealFs, Root, StageTag, TxId,
-    WriteOpts, atomic_replace, discard_staged, remove, stage,
+    Dir, Expect, Fingerprint, FsError, FsOp, FsUnsafeRule, LockDir, OwnerSpec, RealFs, Root,
+    StageTag, TxId, WriteOpts, atomic_replace, discard_staged, remove, stage,
 };
 
 /// Review Track B Finding 2 (mutants R08, R09): `check_name` in `remove` and `discard_staged`
@@ -447,4 +447,72 @@ fn discard_staged_exact_owner_refuses_gid_mismatch() {
         "{err:?}"
     );
     assert!(stage_path.exists());
+}
+
+/// Review Delta NF4: pre-unlink `unlinkat` failure through `Dir::open_trusted` returns exact
+/// `FsError::Io { path, op: FsOp::Unlink, source }` with root-relative path, `!is_committed()`,
+/// and unchanged file bytes for both `remove` and `discard_staged`.
+#[test]
+fn trusted_pre_unlink_failure_preserves_bytes_and_reports_unlink_io() {
+    let t = tmp();
+    std::fs::create_dir_all(t.path().join("etc/sub")).unwrap();
+    for d in ["", "etc", "etc/sub"] {
+        chmod(&t.path().join(d), 0o755);
+    }
+    precreate_lock_dir(t.path());
+    let uid = my_uid(t.path());
+    let gid = my_gid(t.path());
+    let root = Root::fixture(&RealFs, t.path()).unwrap();
+    let locks = LockDir::open(&RealFs, &root, Path::new("run/ouro/fs-locks"), uid).unwrap();
+    let dir = Dir::open_trusted(&RealFs, &root, Path::new("etc/sub"), &locks).unwrap();
+
+    let target_disk = t.path().join("etc/sub/t.conf");
+    std::fs::write(&target_disk, b"old\n").unwrap();
+    let fs = RecFs::default();
+    *fs.fail_op.borrow_mut() = Some(("unlinkat", 5));
+    let err = remove(&fs, &dir, c"t.conf", &Expect::Any).unwrap_err();
+    assert!(!err.is_committed(), "{err:?}");
+    assert!(
+        matches!(
+            &err,
+            FsError::Io {
+                path,
+                op: FsOp::Unlink,
+                source,
+            } if path == Path::new("etc/sub/t.conf") && source.raw_os_error() == Some(5)
+        ),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&target_disk).unwrap(), b"old\n");
+
+    let tx = TxId::new("tx3").unwrap();
+    let staged = stage(
+        &RealFs,
+        &dir,
+        c"t.conf",
+        b"staged\n",
+        &WriteOpts::default(),
+        StageTag::Tx(tx.clone()),
+    )
+    .unwrap();
+    let stage_name = staged.temp_name().to_str().unwrap().to_owned();
+    let stage_disk = t.path().join("etc/sub").join(&stage_name);
+    drop(staged);
+    let fs = RecFs::default();
+    *fs.fail_op.borrow_mut() = Some(("unlinkat", 5));
+    let err = discard_staged(&fs, &dir, &tx, c"t.conf", OwnerSpec::Exact { uid, gid }).unwrap_err();
+    assert!(!err.is_committed(), "{err:?}");
+    assert!(
+        matches!(
+            &err,
+            FsError::Io {
+                path,
+                op: FsOp::Unlink,
+                source,
+            } if path == &PathBuf::from("etc/sub").join(&stage_name)
+                && source.raw_os_error() == Some(5)
+        ),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&stage_disk).unwrap(), b"staged\n");
 }

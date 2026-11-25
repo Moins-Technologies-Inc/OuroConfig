@@ -564,31 +564,14 @@ fn discard_staged_fault_sweep_separates_pre_and_post_unlink_failures() {
 #[test]
 fn post_unlink_dir_fsync_wraps_every_errno_and_error_variant() {
     let assert_source = |source: &FsError, dir_path: &Path, errno: i32, expect_perm: bool| {
-        if expect_perm {
-            assert!(
-                matches!(
-                    source,
-                    FsError::Permission {
-                        path,
-                        op: FsOp::FsyncDir,
-                        source: io,
-                    } if path == dir_path && io.raw_os_error() == Some(errno)
-                ),
-                "errno {errno}: {source:?}"
-            );
-        } else {
-            assert!(
-                matches!(
-                    source,
-                    FsError::Io {
-                        path,
-                        op: FsOp::FsyncDir,
-                        source: io,
-                    } if path == dir_path && io.raw_os_error() == Some(errno)
-                ),
-                "errno {errno}: {source:?}"
-            );
-        }
+        let ok = match (expect_perm, source) {
+            (true, FsError::Permission { path, op, source })
+            | (false, FsError::Io { path, op, source }) => {
+                path == dir_path && *op == FsOp::FsyncDir && source.raw_os_error() == Some(errno)
+            }
+            _ => false,
+        };
+        assert!(ok, "errno {errno}: {source:?}");
     };
     for (errno, expect_permission) in [(28, false), (4, false), (13, true)] {
         let t = tmp();
@@ -741,7 +724,11 @@ fn trusted_remove_and_discard_staged_report_post_unlink_fsync_failure() {
     *fs_pre.fail_op.borrow_mut() = Some(("unlinkat", 5));
     let err = remove(&fs_pre, &dir, c"t.conf", &Expect::Any).unwrap_err();
     assert!(!err.is_committed(), "{err:?}");
-    assert!(target_disk.exists());
+    assert!(
+        matches!(&err, FsError::Io { path, op: FsOp::Unlink, source } if path == Path::new("etc/sub/t.conf") && source.raw_os_error() == Some(5)),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&target_disk).unwrap(), b"old\n");
 
     // 2. Post-unlink dir fsync failure in remove through open_trusted (root-relative paths).
     let fs = RecFs::default();
