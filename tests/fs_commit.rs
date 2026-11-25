@@ -443,8 +443,14 @@ fn remove_fault_sweep_separates_pre_and_post_unlink_failures() {
                             durable: false,
                             source,
                         } if path == &target
-                            && source.op() == Some(FsOp::FsyncDir)
-                            && source.path() == Some(t.path())
+                            && matches!(
+                                source.as_ref(),
+                                FsError::Io {
+                                    path: dir_path,
+                                    op: FsOp::FsyncDir,
+                                    source: io,
+                                } if dir_path == t.path() && io.raw_os_error() == Some(5)
+                            )
                     ),
                     "call {n}: {err:?}"
                 );
@@ -519,8 +525,14 @@ fn discard_staged_fault_sweep_separates_pre_and_post_unlink_failures() {
                             durable: false,
                             source,
                         } if path == &stage_path
-                            && source.op() == Some(FsOp::FsyncDir)
-                            && source.path() == Some(t.path())
+                            && matches!(
+                                source.as_ref(),
+                                FsError::Io {
+                                    path: dir_path,
+                                    op: FsOp::FsyncDir,
+                                    source: io,
+                                } if dir_path == t.path() && io.raw_os_error() == Some(5)
+                            )
                     ),
                     "call {n}: {err:?}"
                 );
@@ -551,6 +563,33 @@ fn discard_staged_fault_sweep_separates_pre_and_post_unlink_failures() {
 /// and `discard_staged`.
 #[test]
 fn post_unlink_dir_fsync_wraps_every_errno_and_error_variant() {
+    let assert_source = |source: &FsError, dir_path: &Path, errno: i32, expect_perm: bool| {
+        if expect_perm {
+            assert!(
+                matches!(
+                    source,
+                    FsError::Permission {
+                        path,
+                        op: FsOp::FsyncDir,
+                        source: io,
+                    } if path == dir_path && io.raw_os_error() == Some(errno)
+                ),
+                "errno {errno}: {source:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    source,
+                    FsError::Io {
+                        path,
+                        op: FsOp::FsyncDir,
+                        source: io,
+                    } if path == dir_path && io.raw_os_error() == Some(errno)
+                ),
+                "errno {errno}: {source:?}"
+            );
+        }
+    };
     for (errno, expect_permission) in [(28, false), (4, false), (13, true)] {
         let t = tmp();
         let target = t.path().join("t.conf");
@@ -563,18 +602,11 @@ fn post_unlink_dir_fsync_wraps_every_errno_and_error_variant() {
         match &err {
             FsError::CommittedUnverified {
                 path,
-                durable,
+                durable: false,
                 source,
             } => {
                 assert_eq!(path, &target);
-                assert!(!durable, "remove errno {errno}: durable must be false");
-                assert_eq!(source.op(), Some(FsOp::FsyncDir), "{source:?}");
-                assert_eq!(source.path(), Some(t.path()));
-                assert_eq!(
-                    matches!(source.as_ref(), FsError::Permission { .. }),
-                    expect_permission,
-                    "remove errno {errno}: {source:?}"
-                );
+                assert_source(source, t.path(), errno, expect_permission);
             }
             other => panic!("remove errno {errno}: expected CommittedUnverified, got {other:?}"),
         }
@@ -600,21 +632,11 @@ fn post_unlink_dir_fsync_wraps_every_errno_and_error_variant() {
         match &err {
             FsError::CommittedUnverified {
                 path,
-                durable,
+                durable: false,
                 source,
             } => {
                 assert_eq!(path, &stage_path);
-                assert!(
-                    !durable,
-                    "discard_staged errno {errno}: durable must be false"
-                );
-                assert_eq!(source.op(), Some(FsOp::FsyncDir), "{source:?}");
-                assert_eq!(source.path(), Some(t.path()));
-                assert_eq!(
-                    matches!(source.as_ref(), FsError::Permission { .. }),
-                    expect_permission,
-                    "discard_staged errno {errno}: {source:?}"
-                );
+                assert_source(source, t.path(), errno, expect_permission);
             }
             other => {
                 panic!("discard_staged errno {errno}: expected CommittedUnverified, got {other:?}")
@@ -627,8 +649,8 @@ fn post_unlink_dir_fsync_wraps_every_errno_and_error_variant() {
     }
 }
 
-/// Review Track A F1 / Track B Finding 5: `CommittedUnverified::Display` states that the change
-/// happened on disk and whether its durability is not confirmed.
+/// Review Track A F1 / Track B Finding 5 / Delta NF1 (mutant D21): `CommittedUnverified::Display`
+/// states that the change happened on disk, whether durability is confirmed, and renders `source`.
 #[test]
 fn committed_unverified_display_states_change_and_durability_status() {
     let t = tmp();
@@ -638,17 +660,30 @@ fn committed_unverified_display_states_change_and_durability_status() {
     let fs = RecFs::default();
     fs.fail_dir_fsync.set(true);
     let unlinked_err = remove(&fs, &dir, c"t.conf", &Expect::Any).unwrap_err();
+    assert!(
+        matches!(
+            unlinked_err,
+            FsError::CommittedUnverified { durable: false, .. }
+        ),
+        "{unlinked_err:?}"
+    );
     let unlinked_msg = unlinked_err.to_string();
     assert!(
         unlinked_msg.contains("committed") && unlinked_msg.contains("on disk"),
         "{unlinked_msg}"
     );
     assert!(
-        unlinked_msg.contains("durability is not confirmed"),
+        unlinked_msg.contains("durability is not confirmed")
+            && !unlinked_msg.contains("verification failed"),
         "{unlinked_msg}"
     );
     assert!(
         unlinked_msg.contains(&target.display().to_string()),
+        "{unlinked_msg}"
+    );
+    assert!(
+        unlinked_msg.contains("fsync_dir")
+            && unlinked_msg.contains(&t.path().display().to_string()),
         "{unlinked_msg}"
     );
 
@@ -658,14 +693,26 @@ fn committed_unverified_display_states_change_and_durability_status() {
     };
     let (t2, result) = commit_through(&after, &WriteOpts::default());
     let durable_err = result.unwrap_err();
+    assert!(
+        matches!(
+            durable_err,
+            FsError::CommittedUnverified { durable: true, .. }
+        ),
+        "{durable_err:?}"
+    );
     let durable_msg = durable_err.to_string();
     assert!(
         durable_msg.contains("committed") && durable_msg.contains("on disk"),
         "{durable_msg}"
     );
-    assert!(durable_msg.contains("verification failed"), "{durable_msg}");
     assert!(
-        durable_msg.contains(&t2.path().join("t.conf").display().to_string()),
+        durable_msg.contains("verification failed")
+            && !durable_msg.contains("durability is not confirmed"),
+        "{durable_msg}"
+    );
+    assert!(
+        durable_msg.contains(&t2.path().join("t.conf").display().to_string())
+            && durable_msg.contains("read_back"),
         "{durable_msg}"
     );
 }
