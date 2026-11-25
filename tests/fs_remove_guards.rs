@@ -25,6 +25,10 @@ fn remove_and_discard_staged_refuse_invalid_names_and_lock_file() {
     let t = tmp();
     let sub = t.path().join("sub");
     std::fs::create_dir(&sub).unwrap();
+    chmod(&sub, 0o700);
+    std::fs::create_dir(sub.join("a")).unwrap();
+    let nested = sub.join("a/b");
+    std::fs::write(&nested, "keep").unwrap();
     let victim = t.path().join("victim.conf");
     std::fs::write(&victim, "keep").unwrap();
     let escaped_stage = t.path().join("x.ouro-tx1.stage");
@@ -50,16 +54,17 @@ fn remove_and_discard_staged_refuse_invalid_names_and_lock_file() {
         c"/../x",
         c".ouro.lock",
     ] {
+        let expected_path = sub.join(bad.to_str().unwrap());
         let err = remove(&RealFs, &dir, bad, &Expect::Any).unwrap_err();
         assert!(!err.is_committed(), "remove {bad:?}: {err:?}");
         assert!(
             matches!(
-                err,
+                &err,
                 FsError::Unsafe {
+                    path,
                     op: FsOp::Unlink,
                     rule: FsUnsafeRule::InvalidName,
-                    ..
-                }
+                } if path == &expected_path
             ),
             "remove {bad:?}: {err:?}"
         );
@@ -67,16 +72,18 @@ fn remove_and_discard_staged_refuse_invalid_names_and_lock_file() {
         assert!(!err.is_committed(), "discard_staged {bad:?}: {err:?}");
         assert!(
             matches!(
-                err,
+                &err,
                 FsError::Unsafe {
+                    path,
                     op: FsOp::Unlink,
                     rule: FsUnsafeRule::InvalidName,
-                    ..
-                }
+                } if path == &expected_path
             ),
             "discard_staged {bad:?}: {err:?}"
         );
     }
+    assert!(nested.exists(), "separator name unlinked nested file");
+    assert!(sub.join("seed.conf").exists(), "seed file was unlinked");
     assert!(victim.exists(), "parent traversal unlinked victim");
     assert!(
         escaped_stage.exists(),
@@ -114,7 +121,13 @@ fn remove_of_missing_entry_with_expect_any_or_fingerprint_is_not_committed() {
         mtime_ns: 0,
         digest: [0; 32],
     };
-    let err = remove(&RealFs, &dir, c"missing.conf", &Expect::Fingerprint(fp)).unwrap_err();
+    let err = remove(
+        &RealFs,
+        &dir,
+        c"missing.conf",
+        &Expect::Fingerprint(fp.clone()),
+    )
+    .unwrap_err();
     assert!(!err.is_committed(), "{err:?}");
     assert!(
         matches!(
@@ -122,16 +135,17 @@ fn remove_of_missing_entry_with_expect_any_or_fingerprint_is_not_committed() {
             FsError::Conflict {
                 path,
                 op: FsOp::Unlink,
+                expected,
                 actual: None,
-                ..
-            } if path == &missing
+            } if path == &missing && expected.as_ref() == &fp
         ),
         "{err:?}"
     );
 }
 
-/// Review Track B Finding 4 (mutant R12): a directory target is refused with `NotRegularFile`
-/// (`!is_committed()`) and kept on disk in both `remove` and `discard_staged`.
+/// Review Track B Finding 4 / Delta NF2 (mutants R12, D11): a directory target is refused with
+/// `NotRegularFile` naming the exact target/stage `path` (`!is_committed()`) and kept on disk in
+/// both `remove` and `discard_staged`.
 #[test]
 fn remove_and_discard_staged_refuse_a_directory_entry() {
     let t = tmp();
@@ -145,12 +159,12 @@ fn remove_and_discard_staged_refuse_a_directory_entry() {
     assert!(!err.is_committed(), "{err:?}");
     assert!(
         matches!(
-            err,
+            &err,
             FsError::Unsafe {
+                path,
                 op: FsOp::Unlink,
                 rule: FsUnsafeRule::NotRegularFile,
-                ..
-            }
+            } if path == &sub
         ),
         "{err:?}"
     );
@@ -161,26 +175,28 @@ fn remove_and_discard_staged_refuse_a_directory_entry() {
     assert!(!err.is_committed(), "{err:?}");
     assert!(
         matches!(
-            err,
+            &err,
             FsError::Unsafe {
+                path,
                 op: FsOp::Unlink,
                 rule: FsUnsafeRule::NotRegularFile,
-                ..
-            }
+            } if path == &stage_dir
         ),
         "{err:?}"
     );
     assert!(stage_dir.is_dir());
 }
 
-/// Review Track B Finding 4 (mutant R11): `discard_staged` runs `dir.check_writable` with
-/// `FsOp::Unlink` before touching the lock file, refusing both group/world-writable User
-/// directories (`OpenToOthers`) and `Dir::open_beneath` handles (`UncheckedDir`).
+/// Review Track B Finding 4 / Delta NF2 (mutants R11, D12, D13, D15): `discard_staged` runs
+/// `dir.check_writable` with `FsOp::Unlink` before touching the lock file, refusing group- or
+/// world-writable User directories (`OpenToOthers`) and `Dir::open_beneath` (`UncheckedDir`),
+/// naming the directory path.
 #[test]
 fn discard_staged_checks_dir_writability_with_unlink_op() {
     let t = tmp();
     let sub = t.path().join("sub");
     std::fs::create_dir(&sub).unwrap();
+    chmod(&sub, 0o700);
     let dir = Dir::open_user(&RealFs, &sub).unwrap();
     let tx = TxId::new("tx1").unwrap();
     let staged = stage(
@@ -195,23 +211,25 @@ fn discard_staged_checks_dir_writability_with_unlink_op() {
     let stage_path = sub.join(staged.temp_name().to_str().unwrap());
     drop(staged);
 
-    chmod(&sub, 0o770);
-    let err = discard_staged(&RealFs, &dir, &tx, c"a.toml", OwnerSpec::Preserve).unwrap_err();
-    chmod(&sub, 0o700);
-    assert!(!err.is_committed(), "{err:?}");
-    assert!(
-        matches!(
-            err,
-            FsError::Unsafe {
-                op: FsOp::Unlink,
-                rule: FsUnsafeRule::OpenToOthers { mode: 0o770 },
-                ..
-            }
-        ),
-        "{err:?}"
-    );
-    assert!(stage_path.exists());
-    assert!(!sub.join(".ouro.lock").exists());
+    for bad_mode in [0o770, 0o702] {
+        chmod(&sub, bad_mode);
+        let err = discard_staged(&RealFs, &dir, &tx, c"a.toml", OwnerSpec::Preserve).unwrap_err();
+        chmod(&sub, 0o700);
+        assert!(!err.is_committed(), "mode {bad_mode:o}: {err:?}");
+        assert!(
+            matches!(
+                &err,
+                FsError::Unsafe {
+                    path,
+                    op: FsOp::Unlink,
+                    rule: FsUnsafeRule::OpenToOthers { mode },
+                } if path == &sub && *mode == bad_mode
+            ),
+            "mode {bad_mode:o}: {err:?}"
+        );
+        assert!(stage_path.exists());
+        assert!(!sub.join(".ouro.lock").exists());
+    }
 
     let root = Root::fixture(&RealFs, t.path()).unwrap();
     let unchecked = Dir::open_beneath(&RealFs, &root, Path::new("sub")).unwrap();
@@ -219,21 +237,22 @@ fn discard_staged_checks_dir_writability_with_unlink_op() {
     assert!(!err.is_committed(), "{err:?}");
     assert!(
         matches!(
-            err,
+            &err,
             FsError::Unsafe {
+                path,
                 op: FsOp::Unlink,
                 rule: FsUnsafeRule::UncheckedDir,
-                ..
-            }
+            } if path == Path::new("sub")
         ),
         "{err:?}"
     );
     assert!(stage_path.exists());
+    assert!(!sub.join(".ouro.lock").exists());
 }
 
-/// Review Track B Finding 4 (mutant R14): `discard_staged` with `OwnerSpec::Preserve` refuses
-/// a stage file owned by a foreign uid (`OwnerMismatch`, `!is_committed()`), tested without
-/// root through `RecFs::fake_ids`.
+/// Review Track B Finding 4 / Delta NF2 (mutants R14, D19): `discard_staged` with
+/// `OwnerSpec::Preserve` refuses a stage file owned by a foreign uid (`OwnerMismatch` naming the
+/// stage file, `!is_committed()`), tested without root through `RecFs::fake_ids`.
 #[test]
 fn discard_staged_preserve_refuses_foreign_owner() {
     let t = tmp();
@@ -258,12 +277,12 @@ fn discard_staged_preserve_refuses_foreign_owner() {
     assert!(!err.is_committed(), "{err:?}");
     assert!(
         matches!(
-            err,
+            &err,
             FsError::Unsafe {
+                path,
                 op: FsOp::Unlink,
                 rule: FsUnsafeRule::OwnerMismatch,
-                ..
-            }
+            } if path == &stage_path
         ),
         "{err:?}"
     );
