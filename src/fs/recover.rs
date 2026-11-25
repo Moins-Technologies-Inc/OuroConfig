@@ -3,7 +3,7 @@
 
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rustix::fs::{FileType, Mode, OFlags};
 
@@ -144,14 +144,28 @@ pub fn staged_files<F: FsOps>(
 /// after `fstatat(AT_SYMLINK_NOFOLLOW)` shows a regular file with `nlink == 1` owned as
 /// `expected_owner` says ([`OwnerSpec::Preserve`]: the effective uid), then `fsync` the
 /// directory. Runs under the directory's lock (see [`super::LockPolicy`]); refused through a
-/// [`super::DirTrust::Unchecked`] handle.
+/// [`super::DirTrust::Unchecked`] handle. A failure after the unlink (the directory `fsync`) is
+/// [`FsError::CommittedUnverified`] with `durable: false` ([`FsError::is_committed`]); every
+/// other error means nothing was unlinked (CORE-003 R75-5).
 ///
-/// ```no_run
-/// use ouro_config::fs::{Dir, OwnerSpec, RealFs, TxId, discard_staged};
-/// # fn config_dir() -> std::path::PathBuf { std::path::PathBuf::from("/") }
-/// let dir = Dir::open_user(&RealFs, &config_dir())?; // a private directory of the caller
-/// discard_staged(&RealFs, &dir, &TxId::new("tx1")?, c"a.toml", OwnerSpec::Preserve)?;
-/// # Ok::<(), ouro_config::fs::FsError>(())
+/// ```
+/// use ouro_config::fs::{
+///     Dir, OwnerSpec, RealFs, StageTag, TxId, WriteOpts, discard_staged, stage,
+/// };
+/// let tmp = tempfile::tempdir()?;
+/// let dir = Dir::open_user(&RealFs, tmp.path())?;
+/// let tx = TxId::new("tx1")?;
+/// let staged = stage(
+///     &RealFs,
+///     &dir,
+///     c"a.toml",
+///     b"a = 1\n",
+///     &WriteOpts::default(),
+///     StageTag::Tx(tx.clone()),
+/// )?;
+/// drop(staged);
+/// discard_staged(&RealFs, &dir, &tx, c"a.toml", OwnerSpec::Preserve)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn discard_staged<F: FsOps>(
     fs: &F,
@@ -191,22 +205,25 @@ pub fn discard_staged<F: FsOps>(
     fs.unlinkat(dir.as_fd(), &stage)
         .map_err(|e| map_io(path.clone(), FsOp::Unlink, e))?;
     tracing::info!(path = %path.display(), "fs.stage_discarded");
-    fsync_dir(fs, dir)
+    fsync_dir_after_unlink(fs, dir, path)
 }
 
 /// Guarded removal (CORE-009 `Op::Remove`): under the directory's lock (see
 /// [`super::LockPolicy`]; refused through a [`super::DirTrust::Unchecked`] handle), check
-/// `name` with
-/// `fstatat(AT_SYMLINK_NOFOLLOW)` against `expect` (symlinks refused), unlink, `fsync` the
-/// directory. With [`Expect::Absent`] an absent target is success and a present one `Exists`;
-/// with [`Expect::Any`] an absent target is `NotFound`.
+/// `name` with `fstatat(AT_SYMLINK_NOFOLLOW)` against `expect` (symlinks refused), unlink,
+/// `fsync` the directory. With [`Expect::Absent`] an absent target is success and a present one
+/// `Exists`; with [`Expect::Any`] an absent target is `NotFound`. A failure after the unlink
+/// (the directory `fsync`) is [`FsError::CommittedUnverified`] with `durable: false`
+/// ([`FsError::is_committed`]); every other error means nothing was unlinked (CORE-003 R75-5).
 ///
-/// ```no_run
+/// ```
 /// use ouro_config::fs::{Dir, Expect, RealFs, remove};
-/// # fn config_dir() -> std::path::PathBuf { std::path::PathBuf::from("/") }
-/// let dir = Dir::open_user(&RealFs, &config_dir())?; // a private directory of the caller
+/// let tmp = tempfile::tempdir()?;
+/// std::fs::write(tmp.path().join("old.toml"), b"a = 1\n")?;
+/// let dir = Dir::open_user(&RealFs, tmp.path())?;
 /// remove(&RealFs, &dir, c"old.toml", &Expect::Any)?;
-/// # Ok::<(), ouro_config::fs::FsError>(())
+/// assert!(!tmp.path().join("old.toml").exists());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn remove<F: FsOps>(fs: &F, dir: &Dir, name: &CStr, expect: &Expect) -> Result<(), FsError> {
     check_name(dir, name, FsOp::Unlink)?;
@@ -226,7 +243,20 @@ pub fn remove<F: FsOps>(fs: &F, dir: &Dir, name: &CStr, expect: &Expect) -> Resu
     fs.unlinkat(dir.as_fd(), name)
         .map_err(|e| map_io(path.clone(), FsOp::Unlink, e))?;
     tracing::info!(path = %path.display(), "fs.removed");
-    fsync_dir(fs, dir)
+    fsync_dir_after_unlink(fs, dir, path)
+}
+
+/// `fsync` `dir` after a successful `unlinkat`, wrapping any failure as
+/// [`FsError::CommittedUnverified`] with `durable: false` (CORE-003 R75-5).
+fn fsync_dir_after_unlink<F: FsOps>(fs: &F, dir: &Dir, path: PathBuf) -> Result<(), FsError> {
+    fsync_dir(fs, dir).map_err(|source| {
+        tracing::error!(path = %path.display(), %source, "fs.unlink.dir_fsync_failed");
+        FsError::CommittedUnverified {
+            path,
+            durable: false,
+            source: Box::new(source),
+        }
+    })
 }
 
 /// Re-open `name` through `dir` with a fresh descriptor and compare its SHA-256 with `digest`.

@@ -226,15 +226,18 @@ pub enum FsError {
         /// Underlying OS error.
         source: io::Error,
     },
-    /// The rename replaced the target, but verifying it afterwards failed (review B-M2): the
-    /// target holds the new bytes. A journal records this as written, never as "nothing
-    /// changed"; [`FsError::is_committed`] tells the two apart.
+    /// The rename replaced the target, or [`super::remove`] / [`super::discard_staged`] unlinked
+    /// it, but a step afterwards failed (review B-M2, CORE-003 R75-5): the change is on disk. A
+    /// journal records this as applied, never as "nothing changed"; [`FsError::is_committed`]
+    /// tells the two apart.
     CommittedUnverified {
-        /// Target path.
+        /// Target (or stage file) path.
         path: PathBuf,
-        /// Whether the directory `fsync` after the rename succeeded (or was not asked for).
+        /// Whether the directory `fsync` after the rename or unlink succeeded (or was not asked
+        /// for).
         durable: bool,
-        /// The failure after the rename (read-back error or mismatch, `fstat`).
+        /// The failure after the rename or unlink (read-back error or mismatch, `fstat`,
+        /// directory `fsync`).
         source: Box<FsError>,
     },
     /// A [`super::LockPolicy`] outside its bounds (review B-m6).
@@ -279,8 +282,30 @@ impl FsError {
         }
     }
 
-    /// Whether the target was replaced although the call failed
-    /// ([`FsError::CommittedUnverified`]); every other error means nothing was renamed.
+    /// Whether the target was replaced or unlinked although the call failed
+    /// ([`FsError::CommittedUnverified`]); every other error means nothing changed.
+    ///
+    /// ```
+    /// use ouro_config::fs::{FsError, FsOp};
+    /// let tmp = tempfile::tempdir()?;
+    /// let target = tmp.path().join("a.toml");
+    /// let pre = FsError::NotFound {
+    ///     path: target.clone(),
+    ///     op: FsOp::Unlink,
+    /// };
+    /// assert!(!pre.is_committed());
+    /// let post = FsError::CommittedUnverified {
+    ///     path: target,
+    ///     durable: false,
+    ///     source: Box::new(FsError::Io {
+    ///         path: tmp.path().to_path_buf(),
+    ///         op: FsOp::FsyncDir,
+    ///         source: std::io::Error::from_raw_os_error(5),
+    ///     }),
+    /// };
+    /// assert!(post.is_committed());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub const fn is_committed(&self) -> bool {
         matches!(self, Self::CommittedUnverified { .. })
@@ -346,11 +371,25 @@ impl fmt::Display for FsError {
             Self::Lock { path, op, source } => {
                 write!(f, "{op}: lock failed on {}: {source}", path.display())
             }
-            Self::CommittedUnverified { path, source, .. } => write!(
-                f,
-                "committed {} but could not verify it: {source}",
-                path.display()
-            ),
+            Self::CommittedUnverified {
+                path,
+                durable,
+                source,
+            } => {
+                if *durable {
+                    write!(
+                        f,
+                        "committed {} on disk, but post-commit verification failed: {source}",
+                        path.display()
+                    )
+                } else {
+                    write!(
+                        f,
+                        "committed {} on disk, but durability is not confirmed: {source}",
+                        path.display()
+                    )
+                }
+            }
             Self::InvalidLockPolicy { attempts, backoff } => write!(
                 f,
                 "lock policy {attempts} x {backoff:?} is outside 1..={MAX_ATTEMPTS} attempts, \
