@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Layered typed configuration and the shared atomic filesystem writer for OuroCore"
 edition = "2024"
 rust-version = "1.100"
-license = "LicenseRef-Proprietary"
+license = "LicenseRef-FCL-1.0"
 publish = false
 
 [lib]
