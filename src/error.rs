@@ -127,6 +127,14 @@ pub struct FieldError {
 
 impl FieldError {
     /// Error for `field` of `namespace` (dotted namespaces allowed).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{FieldError, FieldErrorKind};
+    /// let err = FieldError::new("render", "max_fps", FieldErrorKind::Custom("bad".into()));
+    /// assert_eq!(err.key.to_string(), "render.max_fps");
+    /// ```
     #[must_use]
     pub fn new(namespace: &str, field: &str, kind: FieldErrorKind) -> Self {
         Self {

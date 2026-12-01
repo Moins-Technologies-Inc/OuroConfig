@@ -1,4 +1,4 @@
-//! Declaration macros: [`section!`](crate::section) (R6) and [`app_name!`](crate::app_name).
+//! Declaration macros: [`section!`](crate::section!) (R6) and [`app_name!`](crate::app_name).
 
 /// Declare a typed configuration section: the only place its keys, defaults, docs, ranges and
 /// reload policies exist (ruling R6).

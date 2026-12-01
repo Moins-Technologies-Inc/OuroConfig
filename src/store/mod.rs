@@ -58,6 +58,14 @@ enum Mode {
 
 impl OpenOptions {
     /// User trust over `dirs`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, OpenOptions, Trust};
+    /// let opts = OpenOptions::user(ouro_config::app_name!("demo"), ConfigDirs::under(std::path::Path::new("/tmp/x")));
+    /// assert_eq!(opts.trust(), Trust::User);
+    /// ```
     #[must_use]
     pub fn user(app: AppName, dirs: ConfigDirs) -> Self {
         Self {
@@ -67,6 +75,15 @@ impl OpenOptions {
     }
 
     /// System trust over `root`: reads `/etc/ouro/system.toml`, then `/etc/ouro/<app>.toml`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{OpenOptions, SystemRoot, Trust, fs::RealFs};
+    /// let opts = OpenOptions::system(ouro_config::app_name!("demo"), SystemRoot::production(&RealFs)?);
+    /// assert_eq!(opts.trust(), Trust::System);
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     #[must_use]
     pub fn system(app: AppName, root: SystemRoot) -> Self {
         Self {
@@ -76,12 +93,28 @@ impl OpenOptions {
     }
 
     /// Application name.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, OpenOptions};
+    /// let opts = OpenOptions::user(ouro_config::app_name!("demo"), ConfigDirs::under(std::path::Path::new("/tmp/x")));
+    /// assert_eq!(opts.app().as_str(), "demo");
+    /// ```
     #[must_use]
     pub fn app(&self) -> AppName {
         self.app
     }
 
     /// Trust mode.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, OpenOptions, Trust};
+    /// let opts = OpenOptions::user(ouro_config::app_name!("demo"), ConfigDirs::under(std::path::Path::new("/tmp/x")));
+    /// assert_eq!(opts.trust(), Trust::User);
+    /// ```
     #[must_use]
     pub fn trust(&self) -> Trust {
         match self.mode {
@@ -158,6 +191,21 @@ pub struct Store {
 
 impl Store {
     /// Open with the real filesystem; see [`Store::open_with`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ConfigError`] when opening or validating layers fails (see [`Store::open_with`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, OpenOptions, Registry, Store};
+    /// let tmp = tempfile::tempdir()?;
+    /// let opts = OpenOptions::user(ouro_config::app_name!("doc"), ConfigDirs::under(tmp.path()));
+    /// let (store, _warnings) = Store::open(&opts, &Registry::builder().build()?)?;
+    /// assert_eq!(store.app().as_str(), "doc");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn open(
         opts: &OpenOptions,
         registry: &Registry,
@@ -172,6 +220,22 @@ impl Store {
     /// lower layers keep their values. System trust: every trust violation, missing required
     /// file, syntax error, type error, invalid value or (with `config.strict`) unknown key
     /// fails with an error; there is no fallback to defaults (E16).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ConfigError`] on invalid defaults, or in [`Trust::System`] on any trust
+    /// violation, missing required file, parse/type/validation failure, or strict unknown key.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, OpenOptions, Registry, Store, fs::RealFs};
+    /// let tmp = tempfile::tempdir()?;
+    /// let opts = OpenOptions::user(ouro_config::app_name!("doc"), ConfigDirs::under(tmp.path()));
+    /// let (store, _) = Store::open_with(&RealFs, &opts, &Registry::builder().build()?)?;
+    /// assert_eq!(store.app().as_str(), "doc");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn open_with<F: FsOps>(
         fs: &F,
         opts: &OpenOptions,
@@ -224,6 +288,21 @@ impl Store {
     }
 
     /// The typed value of section `S`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::UnknownNamespace`] if `S` was not registered in the [`Registry`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, ConfigSection, OpenOptions, Registry, Store};
+    /// let tmp = tempfile::tempdir()?;
+    /// let opts = OpenOptions::user(ouro_config::app_name!("doc"), ConfigDirs::under(tmp.path()));
+    /// let (store, _) = Store::open(&opts, &Registry::builder().build()?)?;
+    /// assert!(!*store.get::<ConfigSection>()?.strict());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn get<S: Section>(&self) -> Result<Arc<S>, ConfigError> {
         self.sections
             .get(S::NAMESPACE)
@@ -235,6 +314,22 @@ impl Store {
 
     /// Effective value of `key`, the winning layer with file and `line:col`, every shadowed
     /// value, refused values and the key's declaration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::UnknownKey`] if `key` is neither registered nor present in any layer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, KeyPath, OpenOptions, Registry, Store};
+    /// let tmp = tempfile::tempdir()?;
+    /// let opts = OpenOptions::user(ouro_config::app_name!("doc"), ConfigDirs::under(tmp.path()));
+    /// let (store, _) = Store::open(&opts, &Registry::builder().build()?)?;
+    /// let exp = store.explain(&KeyPath::parse("config.strict")?)?;
+    /// assert_eq!(exp.value.as_deref(), Some("false"));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn explain(&self, key: &KeyPath) -> Result<Explanation, ConfigError> {
         let meta = self.metas.get(key).copied();
         let value = item_at(&self.merged, key).map(display_item);
@@ -260,18 +355,56 @@ impl Store {
     }
 
     /// Application name.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, OpenOptions, Registry, Store};
+    /// let tmp = tempfile::tempdir()?;
+    /// let opts = OpenOptions::user(ouro_config::app_name!("doc"), ConfigDirs::under(tmp.path()));
+    /// let (store, _) = Store::open(&opts, &Registry::builder().build()?)?;
+    /// assert_eq!(store.app().as_str(), "doc");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn app(&self) -> AppName {
         self.app
     }
 
     /// Trust mode.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, OpenOptions, Registry, Store, Trust};
+    /// let tmp = tempfile::tempdir()?;
+    /// let opts = OpenOptions::user(ouro_config::app_name!("doc"), ConfigDirs::under(tmp.path()));
+    /// let (store, _) = Store::open(&opts, &Registry::builder().build()?)?;
+    /// assert_eq!(store.trust(), Trust::User);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn trust(&self) -> Trust {
         self.trust
     }
 
     /// Repair a broken User-trust layer file with the real filesystem; see [`Store::repair_with`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::ReadOnlyTrust`] in [`Trust::System`], or [`ConfigError::Fs`] on
+    /// filesystem failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, OpenOptions, Registry, RepairOutcome, Store, WritableLayer};
+    /// let tmp = tempfile::tempdir()?;
+    /// let opts = OpenOptions::user(ouro_config::app_name!("doc"), ConfigDirs::under(tmp.path()));
+    /// let (store, _) = Store::open(&opts, &Registry::builder().build()?)?;
+    /// assert_eq!(store.repair(WritableLayer::User, |_| true)?, RepairOutcome::NothingToRepair);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn repair(
         &self,
         layer: WritableLayer,
@@ -284,6 +417,23 @@ impl Store {
     /// (owner rule D5, E16): the current bytes go to `<file>.bak-<unix>` (`0600`,
     /// `Expect::Absent`), then the regenerated file replaces the original under a fingerprint
     /// CAS. System trust is never repaired ([`ConfigError::ReadOnlyTrust`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::ReadOnlyTrust`] in [`Trust::System`], or [`ConfigError::Fs`] if
+    /// backing up or rewriting the layer fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{ConfigDirs, OpenOptions, Registry, RepairOutcome, Store, WritableLayer, fs::RealFs};
+    /// let tmp = tempfile::tempdir()?;
+    /// let opts = OpenOptions::user(ouro_config::app_name!("doc"), ConfigDirs::under(tmp.path()));
+    /// let (store, _) = Store::open(&opts, &Registry::builder().build()?)?;
+    /// let out = store.repair_with(&RealFs, WritableLayer::User, |_| false)?;
+    /// assert_eq!(out, RepairOutcome::NothingToRepair);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn repair_with<F: FsOps>(
         &self,
         fs: &F,

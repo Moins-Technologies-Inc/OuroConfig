@@ -71,6 +71,19 @@ pub(crate) enum HostSource {
 
 impl SystemRoot {
     /// `/`, trusted uid 0, host name from `uname`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Fs`] if opening `/` fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::{SystemRoot, fs::RealFs};
+    /// let root = SystemRoot::production(&RealFs)?;
+    /// drop(root);
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     pub fn production<F: FsOps>(fs: &F) -> Result<Self, ConfigError> {
         Ok(Self {
             root: Root::system(fs)?,
@@ -81,6 +94,22 @@ impl SystemRoot {
 
     /// A fixture directory as `/`, with `expected_uid` as the trusted owner (production passes 0;
     /// tests pass their own uid) and no host name. Feature `fixture-root` only.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Fs`] if `path` is not absolute or cannot be opened.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::unix::fs::MetadataExt;
+    /// use ouro_config::{SystemRoot, fs::RealFs};
+    /// let tmp = tempfile::tempdir()?;
+    /// let uid = std::fs::metadata(tmp.path())?.uid();
+    /// let root = SystemRoot::fixture(&RealFs, tmp.path(), uid)?;
+    /// drop(root);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[cfg(feature = "fixture-root")]
     pub fn fixture<F: FsOps>(fs: &F, path: &Path, expected_uid: u32) -> Result<Self, ConfigError> {
         Ok(Self {
@@ -92,6 +121,18 @@ impl SystemRoot {
 
     /// Use `hostname` (lowercased, then validated) instead of `uname`. Feature `fixture-root`
     /// only.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::unix::fs::MetadataExt;
+    /// use ouro_config::{SystemRoot, fs::RealFs};
+    /// let tmp = tempfile::tempdir()?;
+    /// let uid = std::fs::metadata(tmp.path())?.uid();
+    /// let root = SystemRoot::fixture(&RealFs, tmp.path(), uid)?.with_hostname(Some("node-1"));
+    /// drop(root);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[cfg(feature = "fixture-root")]
     #[must_use]
     pub fn with_hostname(mut self, hostname: Option<&str>) -> Self {
@@ -100,6 +141,18 @@ impl SystemRoot {
     }
 
     /// Take the host name from `uname` like production does. Feature `fixture-root` only.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::unix::fs::MetadataExt;
+    /// use ouro_config::{SystemRoot, fs::RealFs};
+    /// let tmp = tempfile::tempdir()?;
+    /// let uid = std::fs::metadata(tmp.path())?.uid();
+    /// let root = SystemRoot::fixture(&RealFs, tmp.path(), uid)?.with_uname_hostname();
+    /// drop(root);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[cfg(feature = "fixture-root")]
     #[must_use]
     pub fn with_uname_hostname(mut self) -> Self {

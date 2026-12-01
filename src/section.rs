@@ -122,6 +122,14 @@ pub struct Registry {
 
 impl Registry {
     /// Start a registry with the built-in sections.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let registry = ouro_config::Registry::builder().build()?;
+    /// assert!(registry.keys("layers").is_some());
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     #[must_use]
     pub fn builder() -> RegistryBuilder {
         RegistryBuilder {
@@ -133,11 +141,28 @@ impl Registry {
     }
 
     /// Registered namespaces in registration order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let registry = ouro_config::Registry::builder().build()?;
+    /// assert_eq!(registry.namespaces().collect::<Vec<_>>(), ["layers", "config"]);
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     pub fn namespaces(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.sections.iter().map(|s| s.namespace)
     }
 
     /// Key metadata of `namespace`, if registered.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let registry = ouro_config::Registry::builder().build()?;
+    /// assert!(registry.keys("config").is_some());
+    /// assert!(registry.keys("unknown").is_none());
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     #[must_use]
     pub fn keys(&self, namespace: &str) -> Option<&'static [KeyMeta]> {
         self.find(namespace).map(|s| (s.keys)())
@@ -159,6 +184,21 @@ pub struct RegistryBuilder {
 
 impl RegistryBuilder {
     /// Add section `S`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// ouro_config::section! {
+    ///     /// Demo section.
+    ///     pub struct Demo in "demo" (version = 1) {
+    ///         /// Toggle.
+    ///         enabled: bool = true, reload = hot;
+    ///     }
+    /// }
+    /// let registry = ouro_config::Registry::builder().with::<Demo>().build()?;
+    /// assert!(registry.keys("demo").is_some());
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     #[must_use]
     pub fn with<S: Section>(mut self) -> Self {
         self.sections.push(SectionInfo::of::<S>());
@@ -167,6 +207,19 @@ impl RegistryBuilder {
 
     /// Check that every namespace is `[a-z][a-z0-9_]*` segments joined by `.`, and that no
     /// namespace equals or contains another, then build.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidNamespace`] if any namespace has invalid syntax, or
+    /// [`ConfigError::DuplicateNamespace`] if two namespaces collide or overlap.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let registry = ouro_config::Registry::builder().build()?;
+    /// assert_eq!(registry.namespaces().count(), 2);
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     pub fn build(self) -> Result<Registry, ConfigError> {
         for (i, section) in self.sections.iter().enumerate() {
             if !valid_namespace(section.namespace) {
@@ -224,6 +277,14 @@ impl AppName {
     /// Whether `name` matches `[a-z][a-z0-9_-]{0,31}` and is not reserved (usable in `const`
     /// context). `system` and `hosts` are reserved: `/etc/ouro/system.toml` is the shared half
     /// of every System-trust pair and `/etc/ouro/hosts/` holds the host layer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::AppName;
+    /// assert!(AppName::is_valid("ouro-files"));
+    /// assert!(!AppName::is_valid("system"));
+    /// ```
     #[must_use]
     pub const fn is_valid(name: &str) -> bool {
         let bytes = name.as_bytes();
@@ -250,6 +311,19 @@ impl AppName {
     }
 
     /// Validate `name` at run time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidAppName`] if [`AppName::is_valid`] returns `false`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::AppName;
+    /// assert_eq!(AppName::new("ouro-files")?.as_str(), "ouro-files");
+    /// assert!(AppName::new("BadName").is_err());
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     pub fn new(name: &'static str) -> Result<Self, ConfigError> {
         if Self::is_valid(name) {
             Ok(Self(name))
@@ -268,6 +342,13 @@ impl AppName {
     }
 
     /// The name.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let app = ouro_config::app_name!("ouro-files");
+    /// assert_eq!(app.as_str(), "ouro-files");
+    /// ```
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         self.0
