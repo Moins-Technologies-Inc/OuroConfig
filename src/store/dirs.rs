@@ -1,6 +1,7 @@
 //! Environment-derived directories of User trust ([`ConfigDirs`]).
 
 use std::ffi::OsString;
+use std::fmt;
 use std::path::PathBuf;
 
 use crate::key::KeyPath;
@@ -14,12 +15,15 @@ pub(crate) const ENV_PREFIX: &str = "OURO_CONFIG__";
 /// once, and tests build a hermetic value with [`ConfigDirs::under`]. System trust never uses
 /// this type (R9: no `$HOME`, XDG or `OURO_*`).
 ///
+/// Hand-written [`fmt::Debug`] summarises `env` and `overrides` by count so neither values nor
+/// unvalidated env/key names leak via `{:?}` (PROVISIONAL Option A of `OQ-8`).
+///
 /// ```
 /// let dirs = ouro_config::ConfigDirs::under(std::path::Path::new("/tmp/fixture"));
 /// assert_eq!(dirs.config_dir.as_deref(), Some(std::path::Path::new("/tmp/fixture/config/ouro")));
 /// assert!(dirs.env.is_empty());
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConfigDirs {
     /// `$XDG_CONFIG_HOME/ouro` (user presets, profiles, hosts and `config.toml`); `None` without
     /// a home directory.
@@ -36,6 +40,22 @@ pub struct ConfigDirs {
     pub env: Vec<(String, String)>,
     /// Programmatic runtime overrides (highest precedence), value as TOML text.
     pub overrides: Vec<(KeyPath, String)>,
+}
+
+impl fmt::Debug for ConfigDirs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_summary = format!("<{} env entries>", self.env.len());
+        let ovr_summary = format!("<{} overrides>", self.overrides.len());
+        f.debug_struct("ConfigDirs")
+            .field("config_dir", &self.config_dir)
+            .field("share_dir", &self.share_dir)
+            .field("etc_dir", &self.etc_dir)
+            .field("runtime_dir", &self.runtime_dir)
+            .field("hostname", &self.hostname)
+            .field("env", &env_summary)
+            .field("overrides", &ovr_summary)
+            .finish()
+    }
 }
 
 impl ConfigDirs {

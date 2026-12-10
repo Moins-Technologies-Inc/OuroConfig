@@ -152,8 +152,9 @@ pub(crate) fn collect<F: FsOps>(
             false,
         )?,
         Some(name) => {
-            tracing::warn!(raw = %name, "config.unsafe_hostname");
-            warnings.push(ConfigWarning::UnsafeHostname { raw: name });
+            let shown = crate::secret::redact_segment(&name);
+            tracing::warn!(raw = %shown, "config.unsafe_hostname");
+            warnings.push(ConfigWarning::UnsafeHostname { raw: shown });
             None
         }
         None => None,
@@ -223,14 +224,14 @@ fn load<F: FsOps>(
         return Ok(None);
     };
     let path = display_path(dirs, name);
-    let leaves = parse_leaves(&bytes).map_err(|error| ConfigError::Parse {
+    let (leaves, doc) = parse_leaves(&bytes).map_err(|error| ConfigError::Parse {
         location: Location {
             layer,
             source: path.display().to_string(),
             line: error.line,
             col: error.col,
         },
-        message: error.message,
+        kind: error.kind,
         backtrace: DevBacktrace::capture(),
     })?;
     tracing::debug!(layer = %layer, path = %path.display(), "config.read_layer");
@@ -239,6 +240,7 @@ fn load<F: FsOps>(
         source: Source::File(path),
         leaves,
         file: None,
+        doc: Some(doc),
     }))
 }
 

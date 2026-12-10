@@ -85,3 +85,19 @@ indexing_slicing = "deny"
 
 [lints.cargo]
 unused_dependencies = "deny"
+
+[[test]]
+name = "slice2b_secrets"
+required-features = ["store"]
+
+[[test]]
+name = "slice2b_toml_fileview"
+required-features = ["store"]
+
+[[test]]
+name = "slice2b_migrations"
+required-features = ["store"]
+
+[[test]]
+name = "slice2b_versions"
+required-features = ["store"]

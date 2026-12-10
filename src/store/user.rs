@@ -1,5 +1,6 @@
 //! User-trust layer discovery and reading (XDG layout, first existing file wins).
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -8,6 +9,8 @@ use super::layers::{Bootstrap, LayerFile, LayerInput, parse_leaves, single_value
 use crate::builtin::MAX_FILE_BYTES_LIMIT;
 use crate::error::ConfigWarning;
 use crate::key::{KeyPath, Layer, Source};
+use crate::secret::{redact_env_name, redact_key_path, redact_segment};
+use crate::section::Registry;
 
 /// Everything User trust read, in precedence order (defaults excluded).
 pub(crate) struct UserLayers {
@@ -23,7 +26,14 @@ struct Candidate {
 }
 
 /// Read every User-trust layer from `dirs`.
-pub(crate) fn collect(dirs: &ConfigDirs, warnings: &mut Vec<ConfigWarning>) -> UserLayers {
+pub(crate) fn collect(
+    dirs: &ConfigDirs,
+    registry: &Registry,
+    sensitive_ns: &BTreeSet<&'static str>,
+    sensitive_keys: &BTreeSet<KeyPath>,
+    known_keys: &BTreeSet<KeyPath>,
+    warnings: &mut Vec<ConfigWarning>,
+) -> UserLayers {
     let mut files = Vec::new();
     let config = dirs.config_dir.as_deref();
     let bootstrap_cap = u64::from(MAX_FILE_BYTES_LIMIT);
@@ -38,10 +48,9 @@ pub(crate) fn collect(dirs: &ConfigDirs, warnings: &mut Vec<ConfigWarning>) -> U
             read_first(Layer::Host, candidates, bootstrap_cap, warnings, &mut files)
         }
         Some(name) => {
-            tracing::warn!(raw = %name, "config.unsafe_hostname");
-            warnings.push(ConfigWarning::UnsafeHostname {
-                raw: name.to_owned(),
-            });
+            let shown = redact_segment(name);
+            tracing::warn!(raw = %shown, "config.unsafe_hostname");
+            warnings.push(ConfigWarning::UnsafeHostname { raw: shown });
             None
         }
         None => None,
@@ -99,18 +108,41 @@ pub(crate) fn collect(dirs: &ConfigDirs, warnings: &mut Vec<ConfigWarning>) -> U
     if bootstrap.env_overrides {
         for (name, value) in &dirs.env {
             match env_key(name) {
-                Some(key) => inputs.push(single_value(Source::Env(name.clone()), key, value)),
-                None => warnings.push(ConfigWarning::IgnoredOverride {
-                    name: name.clone(),
-                    reason: "not OURO_CONFIG__<NS>__<KEY>".to_owned(),
-                }),
+                Some(key) => {
+                    if is_namespace_version_key(&key, registry) {
+                        let shown = redact_env_name(name, sensitive_ns, sensitive_keys);
+                        tracing::warn!(name = %shown, "config.version_override_ignored");
+                        warnings.push(ConfigWarning::IgnoredOverride {
+                            name: shown,
+                            reason: "schema version cannot be overridden via env".to_owned(),
+                        });
+                    } else {
+                        inputs.push(single_value(Source::Env(name.clone()), key, value));
+                    }
+                }
+                None => {
+                    let shown = redact_env_name(name, sensitive_ns, sensitive_keys);
+                    warnings.push(ConfigWarning::IgnoredOverride {
+                        name: shown,
+                        reason: "not OURO_CONFIG__<NS>__<KEY>".to_owned(),
+                    });
+                }
             }
         }
     } else if !dirs.env.is_empty() {
         tracing::debug!(count = dirs.env.len(), "config.env_overrides_disabled");
     }
     for (key, value) in &dirs.overrides {
-        inputs.push(single_value(Source::Override, key.clone(), value));
+        if is_namespace_version_key(key, registry) {
+            let shown = redact_key_path(key, sensitive_ns, sensitive_keys, known_keys).to_string();
+            tracing::warn!(name = %shown, "config.version_override_ignored");
+            warnings.push(ConfigWarning::IgnoredOverride {
+                name: shown,
+                reason: "schema version cannot be overridden programmatically".to_owned(),
+            });
+        } else {
+            inputs.push(single_value(Source::Override, key.clone(), value));
+        }
     }
     UserLayers {
         inputs,
@@ -131,6 +163,19 @@ fn system_candidate(path: PathBuf) -> Candidate {
         path,
         writable: false,
     }
+}
+
+/// Whether `key` is `<registered_namespace>.version` (and not a nested key named `version`).
+fn is_namespace_version_key(key: &KeyPath, registry: &Registry) -> bool {
+    let Some((last, prefix)) = key.segments().split_last() else {
+        return false;
+    };
+    if last != "version" || prefix.is_empty() {
+        return false;
+    }
+    registry
+        .namespaces()
+        .any(|ns| ns.split('.').eq(prefix.iter().map(String::as_str)))
 }
 
 /// `OURO_CONFIG__RENDER__MAX_FPS` -> `render.max_fps`.
@@ -188,27 +233,36 @@ fn read_first<const N: usize>(
         writable: candidate.writable,
         syntax: None,
         invalid: Vec::new(),
+        newer_versions: Vec::new(),
     };
     let parsed = parse_leaves(&file.bytes);
     let input = match parsed {
-        Ok(leaves) => Some(LayerInput {
+        Ok((leaves, doc)) => Some(LayerInput {
             layer,
             source: Source::File(candidate.path.clone()),
             leaves,
             file: Some(index),
+            doc: Some(doc),
         }),
         Err(error) => {
-            // The parser message can quote the file's text: logged by position only (B-m8).
-            tracing::warn!(layer = %layer, path = %candidate.path.display(), line = ?error.line, col = ?error.col, "config.file_broken");
+            tracing::warn!(
+                layer = %layer,
+                path = %candidate.path.display(),
+                line = ?error.line,
+                col = ?error.col,
+                kind = %error.kind,
+                "config.file_broken"
+            );
             warnings.push(ConfigWarning::Broken {
                 layer,
                 path: candidate.path.clone(),
                 line: error.line,
                 col: error.col,
                 key: None,
-                reason: error.message.clone(),
+                kind: error.kind,
+                expected: None,
             });
-            file.syntax = Some(error.message);
+            file.syntax = Some(error.kind);
             None
         }
     };
@@ -234,8 +288,6 @@ fn read_capped(
         });
         None
     };
-    // Refuse a FIFO, socket or device before opening it (opening a FIFO blocks), then open
-    // non-blocking anyway in case the path is swapped in between (review m2).
     match std::fs::metadata(path) {
         Ok(meta) if !meta.is_file() => return unreadable("not a regular file".to_owned()),
         Ok(_) => {}

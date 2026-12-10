@@ -1,5 +1,6 @@
-//! Typed resolution: unknown keys, then deserialise and validate every namespace, refusing the
-//! offending values one by one (User trust) or failing closed (System trust).
+//! Typed resolution: unknown keys, then deserialise and validate every namespace, relocating
+//! errors per layer via `Section::FileView` (step 4), refusing offending values one by one
+//! (User trust) or failing closed (System trust) with closed `DecodeErrorKind` (E228).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,8 +8,11 @@ use super::Trust;
 use super::layers::{LayerFile, LayerInput, Refused};
 use super::merge::{Merged, insert, item_at, merge, namespace_table, relative_to};
 use crate::DevBacktrace;
-use crate::error::{ConfigError, ConfigWarning, FieldError};
-use crate::key::{KeyPath, Rejected, Source};
+use crate::error::{
+    ConfigError, ConfigWarning, DecodeErrorKind, FieldError, FieldErrorKind, format_decode_kind,
+};
+use crate::key::{Contribution, KeyMeta, KeyPath, Rejected, Source};
+use crate::secret::{REDACTED, is_key_sensitive, redact_env_name, redact_key_path, redact_source};
 use crate::section::{Erased, LoadError, Registry, SectionInfo};
 
 /// Result of [`resolve`].
@@ -21,7 +25,7 @@ pub(crate) struct Resolved {
 /// Why a value is refused.
 enum Kind {
     Unknown,
-    Deserialize(String),
+    Deserialize(DecodeErrorKind, Option<&'static str>),
     Invalid(FieldError),
 }
 
@@ -30,11 +34,37 @@ impl Kind {
     fn name(&self) -> &'static str {
         match self {
             Self::Unknown => "unknown_key",
-            Self::Deserialize(_) => "wrong_type",
+            Self::Deserialize(kind, _) => match kind {
+                DecodeErrorKind::Syntax => "syntax",
+                DecodeErrorKind::DuplicateKey => "duplicate_key",
+                DecodeErrorKind::InvalidUtf8 => "invalid_utf8",
+                DecodeErrorKind::RecursionLimit => "recursion_limit",
+                DecodeErrorKind::TypeMismatch => "type_mismatch",
+                DecodeErrorKind::UnknownVariant => "unknown_variant",
+                DecodeErrorKind::UnknownField => "unknown_field",
+                DecodeErrorKind::MissingField => "missing_field",
+                DecodeErrorKind::InvalidValue => "invalid_value",
+                DecodeErrorKind::InvalidSecretRef => "invalid_secret_ref",
+                DecodeErrorKind::InvalidDefault => "invalid_default",
+            },
             Self::Invalid(error) => match error.kind {
-                crate::error::FieldErrorKind::OutOfRange { .. } => "out_of_range",
-                crate::error::FieldErrorKind::InvalidFormat { .. } => "invalid_format",
-                crate::error::FieldErrorKind::Custom(_) => "check_failed",
+                FieldErrorKind::OutOfRange { .. } => "out_of_range",
+                FieldErrorKind::InvalidFormat { .. } => "invalid_format",
+                FieldErrorKind::Custom(_) => "check_failed",
+            },
+        }
+    }
+
+    fn decode_kind(&self) -> (DecodeErrorKind, Option<&'static str>) {
+        match self {
+            Self::Unknown => (DecodeErrorKind::UnknownField, None),
+            Self::Deserialize(kind, expected) => (*kind, *expected),
+            Self::Invalid(err) => match err.kind {
+                FieldErrorKind::OutOfRange { expected }
+                | FieldErrorKind::InvalidFormat { expected } => {
+                    (DecodeErrorKind::InvalidValue, Some(expected))
+                }
+                FieldErrorKind::Custom(_) => (DecodeErrorKind::InvalidValue, None),
             },
         }
     }
@@ -48,6 +78,10 @@ struct Ctx<'a> {
     files: &'a mut [LayerFile],
     rejected: BTreeMap<KeyPath, Vec<Rejected>>,
     excluded: BTreeSet<(usize, KeyPath)>,
+    sensitive_ns: &'a BTreeSet<&'static str>,
+    sensitive_keys: &'a BTreeSet<KeyPath>,
+    known_keys: &'a BTreeSet<KeyPath>,
+    metas: &'a BTreeMap<KeyPath, KeyMeta>,
 }
 
 impl Ctx<'_> {
@@ -60,49 +94,70 @@ impl Ctx<'_> {
         reason: String,
         kind: Kind,
     ) -> Result<(), ConfigError> {
-        let input = self
-            .inputs
-            .get(index)
-            .ok_or_else(|| defaults_bug(key, &reason))?;
+        let input = self.inputs.get(index).ok_or(ConfigError::Defaults {
+            namespace: "<registry>",
+            kind: DecodeErrorKind::InvalidDefault,
+        })?;
         let leaf = input.leaves.iter().find(|l| &l.key == key);
+        let safe_key =
+            redact_key_path(key, self.sensitive_ns, self.sensitive_keys, self.known_keys);
+        let safe_source = redact_source(&input.source, self.sensitive_ns, self.sensitive_keys);
+
         if self.trust == Trust::System || input.source == Source::Defaults {
-            let location = input.location(leaf);
+            let mut location = input.location(leaf);
+            location.source = safe_source.to_string();
             return Err(match kind {
                 Kind::Unknown => ConfigError::StrictUnknownKey {
-                    key: key.clone(),
+                    key: safe_key,
                     location,
                 },
-                Kind::Deserialize(message) => ConfigError::Deserialize {
-                    key: key.clone(),
+                Kind::Deserialize(dk, expected) => ConfigError::Deserialize {
+                    key: safe_key,
                     location,
-                    message,
+                    kind: dk,
+                    expected,
                     backtrace: DevBacktrace::capture(),
                 },
-                Kind::Invalid(error) => ConfigError::Validation {
-                    error: Box::new(error),
-                    location,
-                    backtrace: DevBacktrace::capture(),
-                },
+                Kind::Invalid(mut error) => {
+                    error.key = redact_key_path(
+                        &error.key,
+                        self.sensitive_ns,
+                        self.sensitive_keys,
+                        self.known_keys,
+                    );
+                    ConfigError::Validation {
+                        error: Box::new(error),
+                        location,
+                        backtrace: DevBacktrace::capture(),
+                    }
+                }
             });
         }
-        // The reason quotes the refused value, which may be a secret typed into the wrong
-        // key: the log names the kind of refusal only (review B-m8).
-        tracing::warn!(layer = %input.layer, source = %input.source, key = %key, kind = kind.name(), "config.value_refused");
+
+        let (decode_kind, expected) = kind.decode_kind();
+        tracing::warn!(
+            layer = %input.layer,
+            source = %safe_source,
+            key = %safe_key,
+            kind = kind.name(),
+            "config.value_refused"
+        );
         let warning = match &input.source {
             Source::File(path) => ConfigWarning::Broken {
                 layer: input.layer,
                 path: path.clone(),
                 line: leaf.and_then(|l| l.line),
                 col: leaf.and_then(|l| l.col),
-                key: Some(key.clone()),
-                reason: reason.clone(),
+                key: Some(safe_key.clone()),
+                kind: decode_kind,
+                expected,
             },
             Source::Env(name) => ConfigWarning::IgnoredOverride {
-                name: name.clone(),
+                name: redact_env_name(name, self.sensitive_ns, self.sensitive_keys),
                 reason: reason.clone(),
             },
             Source::Override | Source::Defaults => ConfigWarning::IgnoredOverride {
-                name: key.to_string(),
+                name: safe_key.to_string(),
                 reason: reason.clone(),
             },
         };
@@ -110,38 +165,49 @@ impl Ctx<'_> {
         if let Some(file) = input.file.and_then(|i| self.files.get_mut(i)) {
             file.invalid.push(Refused {
                 key: key.clone(),
+                display_key: safe_key,
                 lines: leaf.and_then(|l| l.lines),
                 reason: reason.clone(),
             });
         }
         if let Some(leaf) = leaf {
+            // Refused values are ALWAYS redacted in `Rejected.contribution.value` (E228 / D1B-F3).
             self.rejected
                 .entry(key.clone())
                 .or_default()
                 .push(Rejected {
-                    contribution: input.contribution(leaf),
+                    contribution: Contribution {
+                        layer: input.layer,
+                        source: safe_source,
+                        line: leaf.line,
+                        col: leaf.col,
+                        value: REDACTED.to_owned(),
+                    },
                     reason,
                 });
         }
         self.excluded.insert((index, key.clone()));
         Ok(())
     }
-}
 
-/// Error for compiled defaults that do not deserialise or validate (a `section!` bug).
-fn defaults_bug(key: &KeyPath, reason: &str) -> ConfigError {
-    ConfigError::Defaults {
-        namespace: "<registry>",
-        message: format!("{key}: {reason}"),
+    fn expected_type(&self, key: &KeyPath) -> Option<&'static str> {
+        self.metas.get(key).map(|m| m.type_name)
     }
 }
 
 /// Resolve `inputs` (index 0 = defaults) against `registry`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve(
     registry: &Registry,
     inputs: &[LayerInput],
     trust: Trust,
     strict: bool,
+    newer_namespaces: &BTreeSet<(usize, &'static str)>,
+    pre_rejected: BTreeMap<KeyPath, Vec<Rejected>>,
+    sensitive_ns: &BTreeSet<&'static str>,
+    sensitive_keys: &BTreeSet<KeyPath>,
+    known_keys: &BTreeSet<KeyPath>,
+    metas: &BTreeMap<KeyPath, KeyMeta>,
     warnings: &mut Vec<ConfigWarning>,
     files: &mut [LayerFile],
 ) -> Result<Resolved, ConfigError> {
@@ -150,10 +216,14 @@ pub(crate) fn resolve(
         trust,
         warnings,
         files,
-        rejected: BTreeMap::new(),
+        rejected: pre_rejected,
         excluded: BTreeSet::new(),
+        sensitive_ns,
+        sensitive_keys,
+        known_keys,
+        metas,
     };
-    check_unknown(registry, &mut ctx, strict)?;
+    check_unknown(registry, &mut ctx, strict, newer_namespaces)?;
     loop {
         let merged = merge(inputs, &ctx.excluded);
         let mut sections = BTreeMap::new();
@@ -170,7 +240,7 @@ pub(crate) fn resolve(
                         if blamed.is_empty() {
                             return Err(ConfigError::Defaults {
                                 namespace: info.namespace,
-                                message: error.to_string(),
+                                kind: DecodeErrorKind::InvalidDefault,
                             });
                         }
                         let reason = error.kind.to_string();
@@ -182,9 +252,15 @@ pub(crate) fn resolve(
                     refused_any = true;
                     break;
                 }
-                Err(LoadError::Deserialize(message)) => {
-                    for (input, key, reason) in culprits(info, &merged, &message)? {
-                        ctx.refuse(input, &key, reason.clone(), Kind::Deserialize(reason))?;
+                Err(LoadError::Deserialize(dk)) => {
+                    // Step 4: try per-layer `Section::FileView` relocation first, then fallback.
+                    let blamed = relocate_via_file_view(info, &ctx, &merged)
+                        .unwrap_or_else(|| culprits(info, &merged, dk));
+                    let blamed = blamed?;
+                    for (input, key, kind) in blamed {
+                        let expected = ctx.expected_type(&key);
+                        let reason = format_decode_kind(kind, expected);
+                        ctx.refuse(input, &key, reason, Kind::Deserialize(kind, expected))?;
                     }
                     refused_any = true;
                     break;
@@ -201,12 +277,90 @@ pub(crate) fn resolve(
     }
 }
 
+/// Step-4 `Section::FileView` relocation: re-deserialise `S::FileView` from each contributing
+/// file layer alone (highest first). Returns `Some(Ok(culprits))` if a file layer failed.
+type BlamedList = Vec<(usize, KeyPath, DecodeErrorKind)>;
+
+fn relocate_via_file_view(
+    info: &SectionInfo,
+    ctx: &Ctx<'_>,
+    merged: &Merged,
+) -> Option<Result<BlamedList, ConfigError>> {
+    let ns_path = KeyPath::from_segments(info.namespace.split('.'));
+    for (index, input) in ctx.inputs.iter().enumerate().enumerate_rev_skip0() {
+        let Some(doc) = &input.doc else {
+            continue;
+        };
+        let mut total_ns_leaves = 0usize;
+        let mut winning_leaves: Vec<&super::layers::Leaf> = Vec::new();
+        for leaf in &input.leaves {
+            if leaf.key == ns_path || leaf.key.starts_with(&ns_path) {
+                total_ns_leaves += 1;
+                if !ctx.excluded.contains(&(index, leaf.key.clone()))
+                    && merged
+                        .provenance
+                        .get(&leaf.key)
+                        .and_then(|p| p.last())
+                        .is_some_and(|w| w.input == index)
+                {
+                    winning_leaves.push(leaf);
+                }
+            }
+        }
+        if winning_leaves.is_empty() {
+            continue;
+        }
+        let pruned_doc = if winning_leaves.len() < total_ns_leaves {
+            let mut table = toml_edit::Table::new();
+            for leaf in &winning_leaves {
+                insert(&mut table, &leaf.key, leaf.item.clone());
+            }
+            let rendered = toml_edit::DocumentMut::from(table).to_string();
+            toml_edit::Document::parse(rendered).ok()
+        } else {
+            None
+        };
+        let target_doc = pruned_doc.as_ref().unwrap_or(doc);
+        if let Err(located) = (info.relocate)(target_doc) {
+            if let Some(ref key) = located.key {
+                let matching: Vec<(usize, KeyPath, DecodeErrorKind)> = winning_leaves
+                    .iter()
+                    .filter(|l| l.key == *key || l.key.starts_with(key))
+                    .map(|l| (index, l.key.clone(), located.kind))
+                    .collect();
+                if !matching.is_empty() {
+                    return Some(Ok(matching));
+                }
+            } else {
+                let all: Vec<(usize, KeyPath, DecodeErrorKind)> = winning_leaves
+                    .iter()
+                    .map(|l| (index, l.key.clone(), located.kind))
+                    .collect();
+                if !all.is_empty() {
+                    return Some(Ok(all));
+                }
+            }
+        }
+    }
+    None
+}
+
+trait EnumerateRevSkip0<T> {
+    fn enumerate_rev_skip0(self) -> Vec<(usize, T)>;
+}
+
+impl<I, T> EnumerateRevSkip0<T> for std::iter::Enumerate<I>
+where
+    I: Iterator<Item = T>,
+{
+    fn enumerate_rev_skip0(self) -> Vec<(usize, T)> {
+        let mut v: Vec<(usize, T)> = self.skip(1).collect();
+        v.reverse();
+        v
+    }
+}
+
 /// The `(input, leaf)` pairs to refuse for a validation error on `key`.
-///
-/// A leaf key is blamed on its winning input. A table-typed field (`check =` on a map) has no
-/// provenance of its own: the error is attributed to the highest input that contributes any
-/// leaf below it, and every leaf it won is refused, so the lower layers' table applies (review
-/// M3). Empty when only the compiled defaults contribute: their own `check` fails.
 fn invalid_culprits(merged: &Merged, key: &KeyPath) -> Vec<(usize, KeyPath)> {
     if let Some(winner) = merged.provenance.get(key).and_then(|p| p.last()) {
         return vec![(winner.input, key.clone())];
@@ -230,13 +384,13 @@ fn invalid_culprits(merged: &Merged, key: &KeyPath) -> Vec<(usize, KeyPath)> {
         .collect()
 }
 
-/// The winning non-default values of `info`'s namespace that fail to load on top of the
-/// defaults alone. When no single value is to blame, every winning value is refused.
+/// Fallback per-candidate culprit isolation when `FileView` does not pinpoint a single file
+/// (e.g. env overrides or cross-layer combination errors).
 fn culprits(
     info: &SectionInfo,
     merged: &Merged,
-    message: &str,
-) -> Result<Vec<(usize, KeyPath, String)>, ConfigError> {
+    dk: DecodeErrorKind,
+) -> Result<Vec<(usize, KeyPath, DecodeErrorKind)>, ConfigError> {
     let defaults = (info.defaults)()?;
     let mut candidates = Vec::new();
     for (key, provs) in &merged.provenance {
@@ -253,34 +407,36 @@ fn culprits(
     if candidates.is_empty() {
         return Err(ConfigError::Defaults {
             namespace: info.namespace,
-            message: message.to_owned(),
+            kind: DecodeErrorKind::InvalidDefault,
         });
     }
     let mut found = Vec::new();
     for (input, key, rel, item) in &candidates {
         let mut table = defaults.clone();
         insert(&mut table, rel, item.clone());
-        let reason = match (info.load)(&table) {
+        let kind = match (info.load)(&table) {
             Ok(_) => continue,
-            Err(LoadError::Deserialize(m)) => m,
-            Err(LoadError::Invalid(errors)) => errors
-                .first()
-                .map_or_else(|| message.to_owned(), |e| e.kind.to_string()),
+            Err(LoadError::Deserialize(k)) => k,
+            Err(LoadError::Invalid(_)) => DecodeErrorKind::InvalidValue,
         };
-        found.push((*input, key.clone(), reason));
+        found.push((*input, key.clone(), kind));
     }
     if found.is_empty() {
-        let reason = format!("invalid in combination: {message}");
         found = candidates
             .into_iter()
-            .map(|(input, key, _, _)| (input, key, reason.clone()))
+            .map(|(input, key, _, _)| (input, key, dk))
             .collect();
     }
     Ok(found)
 }
 
 /// Warn about (or, with `config.strict`, refuse) keys no registered section declares.
-fn check_unknown(registry: &Registry, ctx: &mut Ctx<'_>, strict: bool) -> Result<(), ConfigError> {
+fn check_unknown(
+    registry: &Registry,
+    ctx: &mut Ctx<'_>,
+    strict: bool,
+    newer_namespaces: &BTreeSet<(usize, &'static str)>,
+) -> Result<(), ConfigError> {
     let all: Vec<String> = registry
         .sections()
         .iter()
@@ -299,6 +455,14 @@ fn check_unknown(registry: &Registry, ctx: &mut Ctx<'_>, strict: bool) -> Result
             if is_known(registry, &leaf.key, is_empty_table) {
                 continue;
             }
+            // Newer-than-binary `(layer, namespace)` exemption from `config.strict` (D1B-F8, N20).
+            let in_newer_ns = registry.sections().iter().any(|s| {
+                relative_to(&leaf.key, s.namespace).is_some()
+                    && newer_namespaces.contains(&(index, s.namespace))
+            });
+            if in_newer_ns {
+                continue;
+            }
             if strict {
                 ctx.refuse(
                     index,
@@ -308,12 +472,31 @@ fn check_unknown(registry: &Registry, ctx: &mut Ctx<'_>, strict: bool) -> Result
                 )?;
                 continue;
             }
-            let suggestion = suggest(&leaf.key.to_string(), &all);
-            tracing::warn!(layer = %input.layer, source = %input.source, key = %leaf.key, suggestion = ?suggestion, "config.unknown_key");
+            let safe_key = redact_key_path(
+                &leaf.key,
+                ctx.sensitive_ns,
+                ctx.sensitive_keys,
+                ctx.known_keys,
+            );
+            let safe_source = redact_source(&input.source, ctx.sensitive_ns, ctx.sensitive_keys);
+            let suggestion = if is_key_sensitive(&leaf.key, ctx.sensitive_keys)
+                || crate::secret::sensitive_ns_of(&leaf.key, ctx.sensitive_ns).is_some()
+            {
+                None
+            } else {
+                suggest(&safe_key.to_string(), &all)
+            };
+            tracing::warn!(
+                layer = %input.layer,
+                source = %safe_source,
+                key = %safe_key,
+                suggestion = ?suggestion,
+                "config.unknown_key"
+            );
             ctx.warnings.push(ConfigWarning::UnknownKey {
                 layer: input.layer,
-                source: input.source.to_string(),
-                key: leaf.key.clone(),
+                source: safe_source.to_string(),
+                key: safe_key,
                 suggestion,
             });
         }

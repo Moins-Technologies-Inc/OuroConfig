@@ -4,12 +4,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use toml_edit::{Item, TableLike, Value};
+use toml_edit::{Document, Item, TableLike, Value};
 
 use crate::builtin::{MAX_FILE_BYTES_LIMIT, valid_layer_name};
-use crate::error::{ConfigError, Location};
+use crate::error::{ConfigError, DecodeErrorKind, Location};
 use crate::key::{Contribution, KeyPath, Layer, Source};
 use crate::section::Registry;
+use crate::toml::{classify_parse_error, line_col as toml_line_col};
 
 /// One non-table value of a layer, with its position in the file.
 #[derive(Debug, Clone)]
@@ -30,6 +31,9 @@ pub(crate) struct LayerInput {
     pub(crate) leaves: Vec<Leaf>,
     /// Index into the store's repairable files.
     pub(crate) file: Option<usize>,
+    /// Original spanned document for file layers (used for step-4 `FileView` relocation and
+    /// hostile `version` span recovery).
+    pub(crate) doc: Option<Document<String>>,
 }
 
 impl LayerInput {
@@ -63,42 +67,45 @@ pub(crate) struct LayerFile {
     pub(crate) bytes: Vec<u8>,
     /// Only files under the user's own directories are rewritten.
     pub(crate) writable: bool,
-    /// Syntax error, if the file did not parse.
-    pub(crate) syntax: Option<String>,
+    /// Closed parse error kind, if the file did not parse.
+    pub(crate) syntax: Option<DecodeErrorKind>,
     /// Refused values.
     pub(crate) invalid: Vec<Refused>,
+    /// Newer-than-binary namespaces found in this file `(namespace, found, supported)`.
+    pub(crate) newer_versions: Vec<(&'static str, u32, u32)>,
 }
 
 /// A refused value of a layer file, for repair.
 #[derive(Debug, Clone)]
 pub(crate) struct Refused {
     pub(crate) key: KeyPath,
+    pub(crate) display_key: KeyPath,
     /// First and last line of `key = value`.
     pub(crate) lines: Option<(u32, u32)>,
     pub(crate) reason: String,
 }
 
-/// A syntax error with its position.
+/// A syntax error with its closed kind and position (zero parser text).
 pub(crate) struct SyntaxError {
-    pub(crate) message: String,
+    pub(crate) kind: DecodeErrorKind,
     pub(crate) line: Option<u32>,
     pub(crate) col: Option<u32>,
 }
 
-/// Parse `bytes` (UTF-8 TOML) into leaves with positions.
-pub(crate) fn parse_leaves(bytes: &[u8]) -> Result<Vec<Leaf>, SyntaxError> {
-    let text = std::str::from_utf8(bytes).map_err(|e| SyntaxError {
-        message: format!("not valid UTF-8 at byte {}", e.valid_up_to()),
+/// Parse `bytes` (UTF-8 TOML) into leaves with positions plus the spanned [`Document`].
+pub(crate) fn parse_leaves(bytes: &[u8]) -> Result<(Vec<Leaf>, Document<String>), SyntaxError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| SyntaxError {
+        kind: DecodeErrorKind::InvalidUtf8,
         line: None,
         col: None,
     })?;
-    let doc = toml_edit::Document::parse(text.to_owned()).map_err(|e| {
+    let doc = Document::parse(text.to_owned()).map_err(|e| {
         let (line, col) = e
             .span()
-            .map(|s| line_col(text, s.start))
+            .map(|s| toml_line_col(text, s.start))
             .map_or((None, None), |(l, c)| (Some(l), Some(c)));
         SyntaxError {
-            message: e.message().trim().to_owned(),
+            kind: classify_parse_error(&e),
             line,
             col,
         }
@@ -110,7 +117,7 @@ pub(crate) fn parse_leaves(bytes: &[u8]) -> Result<Vec<Leaf>, SyntaxError> {
         Some(text),
         &mut leaves,
     );
-    Ok(leaves)
+    Ok((leaves, doc))
 }
 
 /// Collect the non-table leaves under `table` (inline tables are descended into).
@@ -133,10 +140,10 @@ pub(crate) fn walk(
             .and_then(|(k, _)| k.span())
             .map(|s| s.start);
         let start = key_start.or_else(|| item.span().map(|s| s.start));
-        let position = raw.zip(start).map(|(text, at)| line_col(text, at));
+        let position = raw.zip(start).map(|(text, at)| toml_line_col(text, at));
         let end_line = raw
             .zip(item.span())
-            .map(|(text, span)| line_col(text, span.end.saturating_sub(1)).0);
+            .map(|(text, span)| toml_line_col(text, span.end.saturating_sub(1)).0);
         out.push(Leaf {
             key,
             item: item.clone(),
@@ -149,19 +156,7 @@ pub(crate) fn walk(
 
 /// 1-based line and column (in characters) of byte offset `at` in `raw`.
 pub(crate) fn line_col(raw: &str, at: usize) -> (u32, u32) {
-    let before = raw.get(..at.min(raw.len())).unwrap_or(raw);
-    let line = before.matches('\n').count().saturating_add(1);
-    let col = before
-        .rsplit('\n')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .count()
-        .saturating_add(1);
-    (
-        u32::try_from(line).unwrap_or(u32::MAX),
-        u32::try_from(col).unwrap_or(u32::MAX),
-    )
+    toml_line_col(raw, at)
 }
 
 /// A value as TOML text, without surrounding whitespace or comments.
@@ -192,6 +187,7 @@ pub(crate) fn defaults_input(registry: &Registry) -> Result<LayerInput, ConfigEr
         source: Source::Defaults,
         leaves,
         file: None,
+        doc: None,
     })
 }
 
@@ -212,6 +208,7 @@ pub(crate) fn single_value(source: Source, key: KeyPath, raw: &str) -> LayerInpu
             lines: None,
         }],
         file: None,
+        doc: None,
     }
 }
 

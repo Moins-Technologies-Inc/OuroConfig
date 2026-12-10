@@ -1,37 +1,51 @@
-//! Declaration macros: [`section!`](crate::section) (R6), [`section_type!`](crate::section_type),
-//! [`registry!`](crate::registry) and [`app_name!`](crate::app_name).
+//! Declaration macros: [`section!`](crate::section) (R6), [`registry!`](crate::registry),
+//! [`app_name!`](crate::app_name), and [`non_secret_type!`](crate::non_secret_type).
 
-/// Declare a typed configuration section: the only place its keys, defaults, docs, ranges and
-/// reload policies exist (ruling R6).
-///
-/// Each field reads `name: Type = default_expr[, range = PATTERN][, check = path], reload =
-/// hot|restart[, ui = toggle|choice|slider|slider(step = N)|text|group][, advanced];`. `range` is
-/// a pattern (`0 | 30..=480`); `check` is a `fn(&Type) -> Result<(), FieldErrorKind>`. The macro
-/// emits the struct (private fields, one getter per field), `Default`, serde `Serialize` and
-/// `Deserialize` (missing keys take their default; unknown keys are ignored here and reported
-/// by the store), and `impl Section`. Field types need `Debug`, `Clone`, `PartialEq` and serde
-/// support; callers need no direct serde dependency.
-///
-/// Compile-time invariants enforced on every section: `version >= 1`, non-empty doc comment and
-/// default on every field, `step > 0` for `slider(step = N)`, and no field named `version`.
+/// Opt plain downstream types into [`NonSecret`](crate::NonSecret) (E228).
 ///
 /// ```
-/// use ouro_config::{Section, UiHint};
+/// #[derive(Debug, Clone, PartialEq)]
+/// struct PlainId(u32);
+/// ouro_config::non_secret_type!(PlainId);
+/// fn check<T: ouro_config::NonSecret>() {}
+/// check::<PlainId>();
+/// ```
+#[macro_export]
+macro_rules! non_secret_type {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl $crate::NonSecret for $ty {})+
+    };
+}
+
+/// Declare a typed configuration section: the only place its keys, defaults, docs, ranges,
+/// reload policies, sensitivity markers, and migrations exist (ruling R6, E228).
+///
+/// Every field NOT marked `, sensitive` must implement [`NonSecret`](crate::NonSecret) at
+/// compile time. For `, sensitive` fields, `KeyMeta.default` is unconditionally `"<redacted>"`
+/// and the generated [`core::fmt::Debug`] implementation redacts those fields.
+///
+/// ```
+/// use ouro_config::{SecretRef, Section, UiHint};
 /// ouro_config::section! {
 ///     /// Demo settings.
-///     pub struct DemoConfig in "demo" (version = 1) {
+///     pub struct DemoConfig in "demo" (version = 2) {
 ///         /// Frame-rate cap; 0 = display rate.
 ///         max_fps: u16 = 0, range = 0 | 30..=480, reload = hot, ui = slider(step = 10), advanced;
 ///         /// Enable the demo.
 ///         enabled: bool = true, reload = restart;
+///         /// Optional secret reference.
+///         api_key: Option<SecretRef> = None, reload = restart, sensitive;
+///     }
+///     migrations {
+///         1 => 2: rename("old_fps", "max_fps");
 ///     }
 /// }
 /// let config = DemoConfig::default();
 /// assert_eq!(*config.max_fps(), 0);
-/// assert_eq!(DemoConfig::keys()[0].range, Some("0 | 30..=480"));
 /// assert_eq!(DemoConfig::keys()[0].ui, Some(UiHint::Slider { step: Some(10) }));
-/// assert!(DemoConfig::keys()[0].advanced);
-/// assert!(!DemoConfig::keys()[0].sensitive);
+/// assert!(DemoConfig::keys()[2].sensitive);
+/// assert_eq!(DemoConfig::keys()[2].default, "<redacted>");
+/// assert_eq!(DemoConfig::migrations().len(), 1);
 /// ```
 ///
 /// `version = 0` fails to compile:
@@ -107,10 +121,16 @@ macro_rules! section {
                 ;
             )*
         }
+        $(
+            migrations {
+                $(
+                    $mfrom:literal => $mto:literal : $( $mop:ident ( $($marg:expr),* $(,)? ) ),+ $(,)? ;
+                )*
+            }
+        )?
     ) => {
         $(#[doc = $sdoc])*
         #[derive(
-            ::core::fmt::Debug,
             ::core::clone::Clone,
             ::core::cmp::PartialEq,
             $crate::__private::serde::Serialize,
@@ -119,6 +139,20 @@ macro_rules! section {
         #[serde(crate = "ouro_config::__private::serde", default)]
         $vis struct $name {
             $( $(#[doc = $fdoc])* $field: $fty, )*
+        }
+
+        impl ::core::fmt::Debug for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                let mut s = f.debug_struct(::core::stringify!($name));
+                $(
+                    if $crate::__field_tail!($($tail_k $(= $tail_v $( ( step = $step ) )? )?),*).2 {
+                        s.field(::core::stringify!($field), &"<redacted>");
+                    } else {
+                        s.field(::core::stringify!($field), &self.$field);
+                    }
+                )*
+                s.finish()
+            }
         }
 
         impl ::core::default::Default for $name {
@@ -137,11 +171,18 @@ macro_rules! section {
             )*
         }
 
+        $(
+            $crate::__check_non_secret_if_needed!(
+                $fty ; $($tail_k $(= $tail_v $( ( step = $step ) )? )?),*
+            );
+        )*
+
         impl $crate::__private::Sealed for $name {}
 
         impl $crate::Section for $name {
             const NAMESPACE: &'static str = $ns;
             const VERSION: u32 = $ver;
+            type FileView = $crate::__private::NamespaceFileView<$name>;
 
             fn keys() -> &'static [$crate::KeyMeta] {
                 const KEYS: &[$crate::KeyMeta] = {
@@ -151,12 +192,24 @@ macro_rules! section {
                                 name: ::core::stringify!($field),
                                 doc: ::core::concat!($($fdoc, "\n",)*),
                                 type_name: ::core::stringify!($fty),
-                                default: ::core::stringify!($default),
+                                default: if $crate::__field_tail!(
+                                    $($tail_k $(= $tail_v $( ( step = $step ) )? )?),*
+                                ).2 {
+                                    "<redacted>"
+                                } else {
+                                    ::core::stringify!($default)
+                                },
                                 range: $crate::__opt_str!($(::core::stringify!($range))?),
                                 reload: $crate::__reload!($reload),
-                                ui: $crate::__field_tail!($($tail_k $(= $tail_v $( ( step = $step ) )? )?),*).0,
-                                advanced: $crate::__field_tail!($($tail_k $(= $tail_v $( ( step = $step ) )? )?),*).1,
-                                sensitive: false,
+                                ui: $crate::__field_tail!(
+                                    $($tail_k $(= $tail_v $( ( step = $step ) )? )?),*
+                                ).0,
+                                advanced: $crate::__field_tail!(
+                                    $($tail_k $(= $tail_v $( ( step = $step ) )? )?),*
+                                ).1,
+                                sensitive: $crate::__field_tail!(
+                                    $($tail_k $(= $tail_v $( ( step = $step ) )? )?),*
+                                ).2,
                             },
                         )*
                     ];
@@ -169,13 +222,16 @@ macro_rules! section {
             fn validate(&self, errors: &mut ::std::vec::Vec<$crate::FieldError>) {
                 let _ = &errors;
                 $(
+                    let is_sens = $crate::__field_tail!(
+                        $($tail_k $(= $tail_v $( ( step = $step ) )? )?),*
+                    ).2;
+                    let _ = is_sens;
                     $(
                         if !::core::matches!(self.$field, $range) {
                             errors.push($crate::FieldError::new(
                                 $ns,
                                 ::core::stringify!($field),
                                 $crate::FieldErrorKind::OutOfRange {
-                                    got: ::std::format!("{:?}", self.$field),
                                     expected: ::core::stringify!($range),
                                 },
                             ));
@@ -183,236 +239,73 @@ macro_rules! section {
                     )?
                     $(
                         if let ::core::result::Result::Err(kind) = $check(&self.$field) {
-                            errors.push($crate::FieldError::new($ns, ::core::stringify!($field), kind));
+                            let err = $crate::FieldError::new($ns, ::core::stringify!($field), kind);
+                            errors.push($crate::__private::redact_field_error(err, is_sens));
                         }
                     )?
                 )*
             }
-        }
-    };
-}
 
-/// Declare a nested typed configuration struct for use inside [`section!`] or [`crate::EnumMap`].
-///
-/// Emits private fields with getters, `Default`, serde `Serialize`/`Deserialize` (via
-/// `ouro_config::__private::serde`, so callers need no direct serde dependency), and
-/// `validate(prefix, errors)` for any declared `range` or `check` rules.
-///
-/// ```
-/// ouro_config::section_type! {
-///     /// Per-surface render overrides.
-///     pub struct SurfaceRender {
-///         look: Option<String> = None;
-///         /// Blur radius.
-///         blur: u8 = 10, range = 0..=100;
-///     }
-/// }
-/// let s = SurfaceRender::default();
-/// assert_eq!(s.look(), &None);
-/// assert_eq!(*s.blur(), 10);
-/// ```
-#[macro_export]
-macro_rules! section_type {
-    (
-        $(#[doc = $sdoc:literal])*
-        $vis:vis struct $name:ident {
-            $($body:tt)*
-        }
-    ) => {
-        $crate::__section_type_parse!(
-            header: [ $(#[doc = $sdoc])* $vis struct $name ],
-            fields: [],
-            rest: [ $($body)* ]
-        );
-    };
-}
-
-/// Internal TT-muncher for [`section_type!`]: splits fields on `;` so `range = <pat>` can sit at
-/// the end of a field without violating `macro_rules!` follow-set rules.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __section_type_parse {
-    (
-        header: [ $(#[doc = $sdoc:literal])* $vis:vis struct $name:ident ],
-        fields: [ $( { docs: [$($fdoc:literal),*], name: $field:ident, ty: $fty:ty, default: $default:expr, mods: [$($mods:tt)*] } )* ],
-        rest: []
-    ) => {
-        $(#[doc = $sdoc])*
-        #[derive(
-            ::core::fmt::Debug,
-            ::core::clone::Clone,
-            ::core::cmp::PartialEq,
-            $crate::__private::serde::Serialize,
-            $crate::__private::serde::Deserialize,
-        )]
-        #[serde(crate = "ouro_config::__private::serde", default)]
-        $vis struct $name {
-            $( $(#[doc = $fdoc])* $field: $fty, )*
-        }
-
-        impl ::core::default::Default for $name {
-            fn default() -> Self {
-                Self { $( $field: $default, )* }
-            }
-        }
-
-        impl $name {
-            $(
-                $crate::__section_type_getter!($field : $fty ; $($fdoc),*);
-            )*
-
-            /// Validate every declared `range` and `check` rule on this struct, reporting
-            /// failures under `prefix`.
-            pub fn validate(
-                &self,
-                prefix: &str,
-                errors: &mut ::std::vec::Vec<$crate::FieldError>,
-            ) {
-                let _ = (prefix, &errors);
-                $(
-                    $crate::__section_type_validate!(self.$field, prefix, ::core::stringify!($field), errors ; $($mods)*);
-                )*
+            fn migrations() -> &'static [$crate::Migration] {
+                const MIGRATIONS: &[$crate::Migration] = &[
+                    $(
+                        $(
+                            $crate::Migration {
+                                from: $mfrom,
+                                to: $mto,
+                                ops: &[
+                                    $( $crate::__migration_op!($mop($($marg),*)) ),+
+                                ],
+                            },
+                        )*
+                    )?
+                ];
+                MIGRATIONS
             }
         }
     };
-    // Field with `range = <pat>, check = <path>;`
-    (
-        header: $header:tt,
-        fields: [ $($parsed:tt)* ],
-        rest: [
-            $(#[doc = $fdoc:literal])*
-            $field:ident : $fty:ty = $default:expr , range = $range:pat , check = $check:path ;
-            $($tail:tt)*
-        ]
-    ) => {
-        $crate::__section_type_parse!(
-            header: $header,
-            fields: [ $($parsed)* { docs: [$($fdoc),*], name: $field, ty: $fty, default: $default, mods: [range = $range , check = $check ,] } ],
-            rest: [ $($tail)* ]
-        );
+}
+
+/// Emit a [`MigrationOp`](crate::MigrationOp) from `section!` `migrations { ... }` syntax.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __migration_op {
+    (rename($from:expr, $to:expr)) => {
+        $crate::MigrationOp::Rename {
+            from: $from,
+            to: $to,
+        }
     };
-    // Field with `range = <pat>;` — match up to `;` by collecting tokens until `;`
-    (
-        header: $header:tt,
-        fields: [ $($parsed:tt)* ],
-        rest: [
-            $(#[doc = $fdoc:literal])*
-            $field:ident : $fty:ty = $default:expr , range = $($tail:tt)*
-        ]
-    ) => {
-        $crate::__section_type_collect_range!(
-            header: $header,
-            fields: [ $($parsed)* ],
-            docs: [$($fdoc),*],
-            name: $field,
-            ty: $fty,
-            default: $default,
-            acc: [],
-            rest: [ $($tail)* ]
-        );
+    (move($from:expr, $to_namespace:expr, $to:expr)) => {
+        $crate::MigrationOp::Move {
+            from: $from,
+            to_namespace: $to_namespace,
+            to: $to,
+        }
     };
-    // Field with `check = <path>;`
-    (
-        header: $header:tt,
-        fields: [ $($parsed:tt)* ],
-        rest: [
-            $(#[doc = $fdoc:literal])*
-            $field:ident : $fty:ty = $default:expr , check = $check:path ;
-            $($tail:tt)*
-        ]
-    ) => {
-        $crate::__section_type_parse!(
-            header: $header,
-            fields: [ $($parsed)* { docs: [$($fdoc),*], name: $field, ty: $fty, default: $default, mods: [check = $check ,] } ],
-            rest: [ $($tail)* ]
-        );
+    (remove($key:expr)) => {
+        $crate::MigrationOp::Remove { key: $key }
     };
-    // Plain field without `range` or `check`
-    (
-        header: $header:tt,
-        fields: [ $($parsed:tt)* ],
-        rest: [
-            $(#[doc = $fdoc:literal])*
-            $field:ident : $fty:ty = $default:expr ;
-            $($tail:tt)*
-        ]
-    ) => {
-        $crate::__section_type_parse!(
-            header: $header,
-            fields: [ $($parsed)* { docs: [$($fdoc),*], name: $field, ty: $fty, default: $default, mods: [] } ],
-            rest: [ $($tail)* ]
-        );
+    (map($key:expr, $map:expr)) => {
+        $crate::MigrationOp::MapValue {
+            key: $key,
+            map: $map,
+        }
     };
 }
 
-/// Collect `range = <pat>` tokens up to `;` and terminate with `,` for `$range:pat`.
+/// Emit a compile-time [`NonSecret`](crate::NonSecret) bound unless `sensitive` is present.
 #[doc(hidden)]
 #[macro_export]
-macro_rules! __section_type_collect_range {
-    (
-        header: $header:tt,
-        fields: [ $($parsed:tt)* ],
-        docs: $docs:tt,
-        name: $field:ident,
-        ty: $fty:ty,
-        default: $default:expr,
-        acc: [ $($acc:tt)+ ],
-        rest: [ ; $($tail:tt)* ]
-    ) => {
-        $crate::__section_type_parse!(
-            header: $header,
-            fields: [ $($parsed)* { docs: $docs, name: $field, ty: $fty, default: $default, mods: [range = $($acc)+ ,] } ],
-            rest: [ $($tail)* ]
-        );
+macro_rules! __check_non_secret_if_needed {
+    ($fty:ty ;) => {
+        const _: () = {
+            $crate::__private::assert_non_secret::<$fty>();
+        };
     };
-    (
-        header: $header:tt,
-        fields: $parsed:tt,
-        docs: $docs:tt,
-        name: $field:ident,
-        ty: $fty:ty,
-        default: $default:expr,
-        acc: [ $($acc:tt)* ],
-        rest: [ $tok:tt $($tail:tt)* ]
-    ) => {
-        $crate::__section_type_collect_range!(
-            header: $header,
-            fields: $parsed,
-            docs: $docs,
-            name: $field,
-            ty: $fty,
-            default: $default,
-            acc: [ $($acc)* $tok ],
-            rest: [ $($tail)* ]
-        );
-    };
-}
-
-/// Emit validation checks for one field of [`section_type!`].
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __section_type_validate {
-    ($val:expr, $prefix:expr, $fname:expr, $errors:expr ;) => {};
-    ($val:expr, $prefix:expr, $fname:expr, $errors:expr ; range = $range:pat ,) => {
-        if !::core::matches!($val, $range) {
-            $errors.push($crate::FieldError::new(
-                $prefix,
-                $fname,
-                $crate::FieldErrorKind::OutOfRange {
-                    got: ::std::format!("{:?}", $val),
-                    expected: ::core::stringify!($range),
-                },
-            ));
-        }
-    };
-    ($val:expr, $prefix:expr, $fname:expr, $errors:expr ; check = $check:path ,) => {
-        if let ::core::result::Result::Err(kind) = $check(&$val) {
-            $errors.push($crate::FieldError::new($prefix, $fname, kind));
-        }
-    };
-    ($val:expr, $prefix:expr, $fname:expr, $errors:expr ; range = $range:pat , check = $check:path ,) => {
-        $crate::__section_type_validate!($val, $prefix, $fname, $errors ; range = $range ,);
-        $crate::__section_type_validate!($val, $prefix, $fname, $errors ; check = $check ,);
+    ($fty:ty ; sensitive $(, $($rest:tt)*)?) => {};
+    ($fty:ty ; $other:ident $(= $v:ident $( ( step = $step:expr ) )? )? $(, $($rest:tt)*)?) => {
+        $crate::__check_non_secret_if_needed!($fty ; $($($rest)*)?);
     };
 }
 
@@ -532,26 +425,6 @@ macro_rules! registry {
     };
 }
 
-/// Getter for [`section_type!`] that supplies a fallback doc comment when none was written.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __section_type_getter {
-    ($field:ident : $fty:ty ; ) => {
-        #[doc = ::core::concat!("Value of `", ::core::stringify!($field), "`.")]
-        #[must_use]
-        pub fn $field(&self) -> &$fty {
-            &self.$field
-        }
-    };
-    ($field:ident : $fty:ty ; $($fdoc:literal),+ ) => {
-        $(#[doc = $fdoc])+
-        #[must_use]
-        pub fn $field(&self) -> &$fty {
-            &self.$field
-        }
-    };
-}
-
 /// `Some(x)` or `None` (internal to [`section!`]).
 #[doc(hidden)]
 #[macro_export]
@@ -607,27 +480,54 @@ macro_rules! __ui {
     };
 }
 
-/// Parse optional `, ui = ...` and `, advanced` modifiers (internal to [`section!`]).
+/// Parse optional `, ui = ...`, `, advanced`, and `, sensitive` modifiers (internal to [`section!`]).
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __field_tail {
     () => {
-        (::core::option::Option::<$crate::UiHint>::None, false)
+        (::core::option::Option::<$crate::UiHint>::None, false, false)
     };
     (advanced) => {
-        (::core::option::Option::<$crate::UiHint>::None, true)
+        (::core::option::Option::<$crate::UiHint>::None, true, false)
+    };
+    (sensitive) => {
+        (::core::option::Option::<$crate::UiHint>::None, false, true)
+    };
+    (advanced, sensitive) => {
+        (::core::option::Option::<$crate::UiHint>::None, true, true)
+    };
+    (sensitive, advanced) => {
+        (::core::option::Option::<$crate::UiHint>::None, true, true)
     };
     (ui = $ui:ident) => {
-        ($crate::__ui!($ui), false)
+        ($crate::__ui!($ui), false, false)
     };
     (ui = $ui:ident ( step = $step:expr )) => {
-        ($crate::__ui!($ui(step = $step)), false)
+        ($crate::__ui!($ui(step = $step)), false, false)
     };
     (ui = $ui:ident, advanced) => {
-        ($crate::__ui!($ui), true)
+        ($crate::__ui!($ui), true, false)
     };
     (ui = $ui:ident ( step = $step:expr ), advanced) => {
-        ($crate::__ui!($ui(step = $step)), true)
+        ($crate::__ui!($ui(step = $step)), true, false)
+    };
+    (ui = $ui:ident, sensitive) => {
+        ($crate::__ui!($ui), false, true)
+    };
+    (ui = $ui:ident ( step = $step:expr ), sensitive) => {
+        ($crate::__ui!($ui(step = $step)), false, true)
+    };
+    (ui = $ui:ident, advanced, sensitive) => {
+        ($crate::__ui!($ui), true, true)
+    };
+    (ui = $ui:ident, sensitive, advanced) => {
+        ($crate::__ui!($ui), true, true)
+    };
+    (ui = $ui:ident ( step = $step:expr ), advanced, sensitive) => {
+        ($crate::__ui!($ui(step = $step)), true, true)
+    };
+    (ui = $ui:ident ( step = $step:expr ), sensitive, advanced) => {
+        ($crate::__ui!($ui(step = $step)), true, true)
     };
 }
 

@@ -128,7 +128,6 @@ fn range_accepts_alternatives_and_bounds() {
         assert_eq!(
             errs[0].kind,
             FieldErrorKind::OutOfRange {
-                got: bad.to_string(),
                 expected: "0 | 30..=480"
             }
         );
