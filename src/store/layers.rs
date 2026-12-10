@@ -222,6 +222,8 @@ pub(crate) struct Bootstrap {
     pub(crate) preset_named: bool,
     pub(crate) profile: Option<String>,
     pub(crate) env_overrides: bool,
+    #[cfg(feature = "watch")]
+    pub(crate) watch: bool,
     pub(crate) strict: bool,
     pub(crate) max_file_bytes: u64,
 }
@@ -253,6 +255,8 @@ impl Bootstrap {
             preset_named,
             profile,
             env_overrides: flag("config.env_overrides", true),
+            #[cfg(feature = "watch")]
+            watch: flag("config.watch", true),
             strict: flag("config.strict", false),
             max_file_bytes,
         }

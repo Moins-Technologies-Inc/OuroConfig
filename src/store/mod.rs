@@ -10,6 +10,8 @@ pub(crate) mod dirs;
 pub(crate) mod layers;
 mod merge;
 mod migrate;
+#[cfg(feature = "watch")]
+mod reload;
 mod repair;
 mod resolve;
 mod user;
@@ -19,6 +21,8 @@ use std::fmt;
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "watch")]
+use std::time::Duration;
 
 use crate::error::{ConfigError, ConfigWarning};
 use crate::fs::{FsOps, RealFs};
@@ -31,6 +35,8 @@ use crate::secret::{
 use crate::section::SectionInfo;
 use crate::section::{AppName, Erased, Registry, Section};
 use crate::trust::SystemRoot;
+#[cfg(feature = "watch")]
+use layers::LayerInput;
 use layers::{LayerFile, defaults_input, display_item};
 use merge::{Prov, item_at};
 
@@ -64,6 +70,8 @@ pub enum Trust {
 pub struct OpenOptions {
     app: AppName,
     mode: Mode,
+    #[cfg(all(feature = "watch", feature = "fixture-root"))]
+    watch_fault: Option<crate::watch::WatchFault>,
 }
 
 /// The layout behind [`OpenOptions`].
@@ -89,6 +97,8 @@ impl OpenOptions {
         Self {
             app,
             mode: Mode::User(dirs),
+            #[cfg(all(feature = "watch", feature = "fixture-root"))]
+            watch_fault: None,
         }
     }
 
@@ -98,7 +108,18 @@ impl OpenOptions {
         Self {
             app,
             mode: Mode::System(root),
+            #[cfg(all(feature = "watch", feature = "fixture-root"))]
+            watch_fault: None,
         }
+    }
+
+    /// Inject an inotify fault for hermetic degradation tests (`ENOSPC`/`EMFILE`/network fs).
+    /// Feature `fixture-root` + `watch` only.
+    #[cfg(all(feature = "watch", feature = "fixture-root"))]
+    #[must_use]
+    pub fn with_watch_fault(mut self, fault: crate::watch::WatchFault) -> Self {
+        self.watch_fault = Some(fault);
+        self
     }
 
     /// Application name.
@@ -205,6 +226,16 @@ pub struct Store {
     files: Vec<LayerFile>,
     dirs: Option<ConfigDirs>,
     registry: Registry,
+    #[cfg(feature = "watch")]
+    user_dirs: Option<ConfigDirs>,
+    #[cfg(feature = "watch")]
+    last_valid_inputs: BTreeMap<(Layer, PathBuf), LayerInput>,
+    #[cfg(feature = "watch")]
+    ns_hashes: BTreeMap<&'static str, u64>,
+    #[cfg(feature = "watch")]
+    watcher: Option<crate::watch::Watcher>,
+    #[cfg(feature = "watch")]
+    seen_missing_targets: BTreeSet<(Layer, String)>,
 }
 
 impl Store {
@@ -252,6 +283,8 @@ impl Store {
         let defaults_layer = defaults_input(registry)?;
         let defaults = merge::merge(std::slice::from_ref(&defaults_layer), &BTreeSet::new()).table;
         let mut inputs = vec![defaults_layer];
+        #[cfg(feature = "watch")]
+        let mut bootstrap_watch = false;
         let dirs_clone = match &opts.mode {
             Mode::User(dirs) => Some(dirs.clone()),
             Mode::System(_) => None,
@@ -266,6 +299,10 @@ impl Store {
                     &known_keys,
                     &mut warnings,
                 );
+                #[cfg(feature = "watch")]
+                {
+                    bootstrap_watch = found.bootstrap.watch;
+                }
                 inputs.extend(found.inputs);
                 (found.files, found.bootstrap.strict)
             }
@@ -299,6 +336,8 @@ impl Store {
             &metas,
             &mut warnings,
             &mut files,
+            #[cfg(feature = "watch")]
+            None,
         )?;
 
         let mut display_keys = BTreeMap::new();
@@ -317,6 +356,48 @@ impl Store {
             warnings = warnings.len(),
             "config.loaded"
         );
+        #[cfg(feature = "watch")]
+        let last_valid_inputs = reload::snapshot_valid_inputs(&inputs, &files);
+        #[cfg(feature = "watch")]
+        let seen_missing_targets: BTreeSet<(Layer, String)> = warnings
+            .iter()
+            .filter_map(|w| match w {
+                ConfigWarning::MissingLayerTarget { layer, name } => Some((*layer, name.clone())),
+                _ => None,
+            })
+            .collect();
+        #[cfg(feature = "watch")]
+        let user_dirs = match &opts.mode {
+            Mode::User(dirs) => Some(dirs.clone()),
+            Mode::System(_) => None,
+        };
+        #[cfg(feature = "watch")]
+        let watcher = if trust == Trust::User && bootstrap_watch {
+            user_dirs.as_ref().map(|dirs| {
+                let debounce_ms = resolved
+                    .sections
+                    .get(crate::ConfigSection::NAMESPACE)
+                    .and_then(|e| e.downcast_ref::<crate::ConfigSection>())
+                    .map_or(150_u32, |c| *c.reload_debounce_ms());
+                let ops: Box<dyn crate::watch::InotifyOps> = {
+                    #[cfg(feature = "fixture-root")]
+                    {
+                        match opts.watch_fault {
+                            Some(fault) => Box::new(crate::watch::FaultInotify::new(fault)),
+                            None => Box::new(crate::watch::RealInotify),
+                        }
+                    }
+                    #[cfg(not(feature = "fixture-root"))]
+                    {
+                        Box::new(crate::watch::RealInotify)
+                    }
+                };
+                crate::watch::Watcher::new(dirs, Duration::from_millis(u64::from(debounce_ms)), ops)
+            })
+        } else {
+            None
+        };
+
         let store = Self {
             app: opts.app,
             trust,
@@ -335,6 +416,16 @@ impl Store {
             files,
             dirs: dirs_clone,
             registry: registry.clone_internal(),
+            #[cfg(feature = "watch")]
+            user_dirs,
+            #[cfg(feature = "watch")]
+            last_valid_inputs,
+            #[cfg(feature = "watch")]
+            ns_hashes: resolved.ns_hashes,
+            #[cfg(feature = "watch")]
+            watcher,
+            #[cfg(feature = "watch")]
+            seen_missing_targets,
         };
         Ok((store, warnings))
     }
