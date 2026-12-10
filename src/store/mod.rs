@@ -4,8 +4,8 @@
 
 mod apply;
 mod apply_edit;
-mod apply_validate;
-mod backup;
+pub(crate) mod apply_validate;
+pub(crate) mod backup;
 pub(crate) mod dirs;
 pub(crate) mod layers;
 mod merge;
@@ -593,6 +593,11 @@ impl Store {
     #[must_use]
     pub fn trust(&self) -> Trust {
         self.trust
+    }
+
+    /// Loaded User-trust layer files (for `cli::Command::Migrate`).
+    pub(crate) fn layer_files(&self) -> &[LayerFile] {
+        &self.files
     }
 
     /// Repair a broken User-trust layer file with the real filesystem; see [`Store::repair_with`].

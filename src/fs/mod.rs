@@ -42,4 +42,4 @@ pub use writer::{
 #[cfg(feature = "store")]
 pub(crate) use dir::{BENEATH, DIR_FLAGS};
 #[cfg(feature = "store")]
-pub(crate) use ops::open_nonblocking;
+pub(crate) use ops::{open_nonblocking, read_regular_nofollow_at};
