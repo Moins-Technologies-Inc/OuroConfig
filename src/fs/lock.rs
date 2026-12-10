@@ -94,6 +94,21 @@ pub struct LockPolicy {
 impl LockPolicy {
     /// A policy of `attempts` tries, `backoff` apart, or [`FsError::InvalidLockPolicy`] when
     /// it is outside the bounds above.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::InvalidLockPolicy`] if `attempts`, `backoff`, or their product is
+    /// outside the allowed bounds.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use ouro_config::fs::LockPolicy;
+    /// let policy = LockPolicy::new(5, Duration::from_millis(10))?;
+    /// assert_eq!(policy.attempts(), 5);
+    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// ```
     pub fn new(attempts: u32, backoff: Duration) -> Result<Self, FsError> {
         let total = backoff.saturating_mul(attempts);
         let valid = (1..=MAX_ATTEMPTS).contains(&attempts)
@@ -107,12 +122,26 @@ impl LockPolicy {
     }
 
     /// Number of attempts (at least one).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::fs::LockPolicy;
+    /// assert_eq!(LockPolicy::default().attempts(), 50);
+    /// ```
     #[must_use]
     pub fn attempts(&self) -> u32 {
         self.attempts
     }
 
     /// Pause between two attempts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::fs::LockPolicy;
+    /// assert_eq!(LockPolicy::default().backoff().as_millis(), 20);
+    /// ```
     #[must_use]
     pub fn backoff(&self) -> Duration {
         self.backoff
@@ -176,6 +205,24 @@ impl LockDir {
     ///
     /// Only with feature `fixture-root` (tests): shipped builds use [`LockDir::system`]
     /// (review B2-m3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Unsafe`] if any component fails ownership or mode checks, or
+    /// [`FsError::Io`] on OS errors.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{os::unix::fs::MetadataExt, path::Path};
+    /// use ouro_config::fs::{LockDir, RealFs, Root};
+    /// let tmp = tempfile::tempdir()?;
+    /// let uid = std::fs::metadata(tmp.path())?.uid();
+    /// let root = Root::fixture(&RealFs, tmp.path())?;
+    /// let locks = LockDir::open(&RealFs, &root, Path::new("run/ouro/fs-locks"), uid)?;
+    /// assert_eq!(locks.owner(), uid);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[cfg(feature = "fixture-root")]
     pub fn open<F: FsOps>(fs: &F, root: &Root, rel: &Path, owner: u32) -> Result<Self, FsError> {
         Self::open_at(fs, root, rel, owner)
@@ -185,6 +232,21 @@ impl LockDir {
     ///
     /// Opens (creating them if needed) `run/ouro` (`0755`) and `run/ouro/fs-locks` (`0700`)
     /// with the rules of `LockDir::open`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Unsafe`] if any component fails root ownership or mode checks, or
+    /// [`FsError::Permission`] / [`FsError::Io`] on OS errors.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ouro_config::fs::{LockDir, RealFs, Root};
+    /// let root = Root::system(&RealFs)?;
+    /// let locks = LockDir::system(&RealFs, &root)?;
+    /// assert_eq!(locks.owner(), 0);
+    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// ```
     pub fn system<F: FsOps>(fs: &F, root: &Root) -> Result<Self, FsError> {
         Self::open_at(fs, root, Path::new(SYSTEM_LOCK_DIR), 0)
     }
@@ -219,12 +281,38 @@ impl LockDir {
     }
 
     /// The trusted owner (0 in production).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{os::unix::fs::MetadataExt, path::Path};
+    /// use ouro_config::fs::{LockDir, RealFs, Root};
+    /// let tmp = tempfile::tempdir()?;
+    /// let uid = std::fs::metadata(tmp.path())?.uid();
+    /// let root = Root::fixture(&RealFs, tmp.path())?;
+    /// let locks = LockDir::open(&RealFs, &root, Path::new("run/ouro/fs-locks"), uid)?;
+    /// assert_eq!(locks.owner(), uid);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn owner(&self) -> u32 {
         self.inner.owner
     }
 
     /// Root-relative path, for diagnostics.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{os::unix::fs::MetadataExt, path::Path};
+    /// use ouro_config::fs::{LockDir, RealFs, Root};
+    /// let tmp = tempfile::tempdir()?;
+    /// let uid = std::fs::metadata(tmp.path())?.uid();
+    /// let root = Root::fixture(&RealFs, tmp.path())?;
+    /// let locks = LockDir::open(&RealFs, &root, Path::new("run/ouro/fs-locks"), uid)?;
+    /// assert_eq!(locks.path(), Path::new("run/ouro/fs-locks"));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.inner.path

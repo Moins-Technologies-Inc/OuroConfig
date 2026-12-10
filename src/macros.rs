@@ -1,4 +1,4 @@
-//! Declaration macros: [`section!`](crate::section) (R6), [`registry!`](crate::registry),
+//! Declaration macros: [`section!`](crate::section!) (R6), [`registry!`](crate::registry),
 //! [`app_name!`](crate::app_name), and [`non_secret_type!`](crate::non_secret_type).
 
 /// Opt plain downstream types into [`NonSecret`](crate::NonSecret) (E228).

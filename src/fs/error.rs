@@ -265,6 +265,15 @@ pub enum FsError {
 
 impl FsError {
     /// Return the path associated with this error, if applicable.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::{Path, PathBuf};
+    /// use ouro_config::fs::{FsError, FsOp};
+    /// let err = FsError::NotFound { path: PathBuf::from("/tmp/a.toml"), op: FsOp::Stat };
+    /// assert_eq!(err.path(), Some(Path::new("/tmp/a.toml")));
+    /// ```
     #[must_use]
     pub fn path(&self) -> Option<&std::path::Path> {
         match self {
@@ -312,6 +321,15 @@ impl FsError {
     }
 
     /// Return the filesystem operation associated with this error, if applicable.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::PathBuf;
+    /// use ouro_config::fs::{FsError, FsOp};
+    /// let err = FsError::NotFound { path: PathBuf::from("/tmp/a.toml"), op: FsOp::Unlink };
+    /// assert_eq!(err.op(), Some(FsOp::Unlink));
+    /// ```
     #[must_use]
     pub const fn op(&self) -> Option<FsOp> {
         match self {

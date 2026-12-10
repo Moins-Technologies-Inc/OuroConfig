@@ -63,6 +63,13 @@ impl ConfigDirs {
     /// `OURO_CONFIG_DIR` (tests: replaces `$XDG_CONFIG_HOME/ouro`), `XDG_RUNTIME_DIR`
     /// (absolute only), `OURO_HOST` and `OURO_CONFIG__*`. Relative `XDG_*` values are ignored
     /// per the XDG spec.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let dirs = ouro_config::ConfigDirs::from_env();
+    /// assert_eq!(dirs.etc_dir, std::path::Path::new("/etc/ouro"));
+    /// ```
     #[must_use]
     pub fn from_env() -> Self {
         let get = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
@@ -98,6 +105,13 @@ impl ConfigDirs {
 
     /// Hermetic layout under `base`: `config/ouro`, `share/ouro`, `etc/ouro`, `run/ouro`; no host
     /// name, no env overrides.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let dirs = ouro_config::ConfigDirs::under(std::path::Path::new("/tmp/demo"));
+    /// assert_eq!(dirs.share_dir, std::path::Path::new("/tmp/demo/share/ouro"));
+    /// ```
     #[must_use]
     pub fn under(base: &std::path::Path) -> Self {
         Self {
