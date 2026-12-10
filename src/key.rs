@@ -1,4 +1,4 @@
-//! Key paths, layers, key metadata and `explain` results.
+//! Key paths, layers, key metadata, `list` entries and `explain` results.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -246,7 +246,8 @@ pub enum Reload {
 /// Widget hint for generated settings UIs.
 ///
 /// ```
-/// assert_ne!(ouro_config::UiHint::Toggle, ouro_config::UiHint::Text);
+/// use ouro_config::UiHint;
+/// assert_ne!(UiHint::Toggle, UiHint::Slider { step: Some(10) });
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiHint {
@@ -254,8 +255,11 @@ pub enum UiHint {
     Toggle,
     /// One of a fixed set.
     Choice,
-    /// Numeric slider.
-    Slider,
+    /// Numeric slider, with an optional positive step size.
+    Slider {
+        /// Optional step increment (always `> 0` when `Some`).
+        step: Option<u64>,
+    },
     /// Free text.
     Text,
     /// Nested group.
@@ -279,6 +283,10 @@ pub struct KeyMeta {
     pub reload: Reload,
     /// UI hint, if declared.
     pub ui: Option<UiHint>,
+    /// Whether the key is marked `, advanced` for generated UIs.
+    pub advanced: bool,
+    /// Whether the key holds sensitive data (always `false` in Slice 2a).
+    pub sensitive: bool,
 }
 
 impl KeyMeta {
@@ -291,6 +299,45 @@ impl KeyMeta {
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join(" ")
+    }
+}
+
+/// One entry returned by [`crate::Store::list`].
+///
+/// ```
+/// use ouro_config::{ConfigDirs, KeyPath, OpenOptions, Registry, Store};
+/// let dirs = ConfigDirs::under(std::path::Path::new("/nonexistent/ouro-doc"));
+/// let registry = Registry::builder().build()?;
+/// let (store, _) = Store::open(&OpenOptions::user(ouro_config::app_name!("doc"), dirs), &registry)?;
+/// let prefix = KeyPath::parse("config.strict")?;
+/// let entry = store.list(Some(&prefix), false).next().expect("config.strict is registered");
+/// assert_eq!(entry.value.as_deref(), Some("false"));
+/// assert!(!entry.changed);
+/// # Ok::<(), ouro_config::ConfigError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry<'a> {
+    /// Full key path (`render.max_fps`).
+    pub key: &'a KeyPath,
+    /// Effective value as TOML text (`None`: unset, e.g. an absent optional key).
+    pub value: Option<String>,
+    /// Winning layer (`Layer::Defaults` when only the compiled default applies).
+    pub layer: Layer,
+    /// Whether the effective value differs semantically from the compiled default.
+    pub changed: bool,
+    /// Declaration metadata, if the key is registered.
+    pub meta: Option<&'a KeyMeta>,
+}
+
+impl fmt::Display for Entry<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} = {} ({})",
+            self.key,
+            self.value.as_deref().unwrap_or("<unset>"),
+            self.layer
+        )
     }
 }
 

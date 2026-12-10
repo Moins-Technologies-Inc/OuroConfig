@@ -54,9 +54,10 @@ pub(crate) enum LoadError {
     Invalid(Vec<FieldError>),
 }
 
-/// Type-erased entry points of one [`Section`].
+/// Type-erased entry points of one [`Section`]. Not part of the public semver contract.
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub(crate) struct SectionInfo {
+pub struct SectionInfo {
     pub(crate) namespace: &'static str,
     pub(crate) keys: fn() -> &'static [KeyMeta],
     pub(crate) defaults: fn() -> Result<Table, ConfigError>,
@@ -72,6 +73,13 @@ impl SectionInfo {
             load: load_of::<S>,
         }
     }
+}
+
+/// Construct a [`SectionInfo`] for `S` (used by [`crate::registry!`]).
+#[doc(hidden)]
+#[must_use]
+pub fn __section_info<S: Section>() -> SectionInfo {
+    SectionInfo::of::<S>()
 }
 
 /// `S::default()` as a TOML table (the defaults layer of the namespace).
@@ -108,8 +116,9 @@ fn one_line(err: &toml_edit::de::Error) -> String {
         .to_owned()
 }
 
-/// The sections a binary knows. Built with [`Registry::builder`]; the crate's own namespaces
-/// `layers` ([`crate::LayersConfig`]) and `config` ([`crate::ConfigSection`]) are always present.
+/// The sections a binary knows. Built with [`Registry::builder`] or [`crate::registry!`]; the
+/// crate's own namespaces `layers` ([`crate::LayersConfig`]) and `config`
+/// ([`crate::ConfigSection`]) are always present.
 ///
 /// ```
 /// let registry = ouro_config::Registry::builder().build()?;
@@ -130,6 +139,13 @@ impl Registry {
                 SectionInfo::of::<crate::ConfigSection>(),
             ],
         }
+    }
+
+    /// Build from sections whose namespaces were validated at compile time by [`crate::registry!`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __from_validated_sections(sections: Vec<SectionInfo>) -> Self {
+        Self { sections }
     }
 
     /// Registered namespaces in registration order.
@@ -169,13 +185,13 @@ impl RegistryBuilder {
     /// namespace equals or contains another, then build.
     pub fn build(self) -> Result<Registry, ConfigError> {
         for (i, section) in self.sections.iter().enumerate() {
-            if !valid_namespace(section.namespace) {
+            if !is_valid_namespace(section.namespace) {
                 return Err(ConfigError::InvalidNamespace {
                     namespace: section.namespace.to_owned(),
                 });
             }
             for earlier in self.sections.iter().take(i) {
-                if overlaps(section.namespace, earlier.namespace) {
+                if namespaces_overlap(section.namespace, earlier.namespace) {
                     return Err(ConfigError::DuplicateNamespace {
                         namespace: section.namespace.to_owned(),
                         other: earlier.namespace.to_owned(),
@@ -189,22 +205,51 @@ impl RegistryBuilder {
     }
 }
 
-/// `[a-z][a-z0-9_]*` segments joined by `.`.
-fn valid_namespace(ns: &str) -> bool {
-    ns.split('.').all(|seg| {
-        let mut bytes = seg.bytes();
-        bytes.next().is_some_and(|b| b.is_ascii_lowercase())
-            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    })
+/// `[a-z][a-z0-9_]*` segments joined by `.` (usable in `const` context).
+pub(crate) const fn is_valid_namespace(ns: &str) -> bool {
+    let mut rest = ns.as_bytes();
+    if rest.is_empty() {
+        return false;
+    }
+    let mut at_segment_start = true;
+    while let [b, tail @ ..] = rest {
+        if at_segment_start {
+            if !b.is_ascii_lowercase() {
+                return false;
+            }
+            at_segment_start = false;
+        } else if *b == b'.' {
+            at_segment_start = true;
+        } else if !(b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_') {
+            return false;
+        }
+        rest = tail;
+    }
+    !at_segment_start
 }
 
-/// Whether one namespace equals the other or is a dotted prefix of it.
-fn overlaps(a: &str, b: &str) -> bool {
-    let prefix = |short: &str, long: &str| {
-        long.strip_prefix(short)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-    };
-    prefix(a, b) || prefix(b, a)
+/// Whether `short` equals `long` or is a dotted prefix of `long` (usable in `const` context).
+const fn is_dotted_prefix(short: &[u8], long: &[u8]) -> bool {
+    if short.len() > long.len() {
+        return false;
+    }
+    let mut rs = short;
+    let mut rl = long;
+    while let ([bs, ts @ ..], [bl, tl @ ..]) = (rs, rl) {
+        if *bs != *bl {
+            return false;
+        }
+        rs = ts;
+        rl = tl;
+    }
+    matches!(rl, [] | [b'.', ..])
+}
+
+/// Whether one namespace equals the other or is a dotted prefix of it (usable in `const` context).
+pub(crate) const fn namespaces_overlap(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    is_dotted_prefix(ab, bb) || is_dotted_prefix(bb, ab)
 }
 
 /// A validated application name (`[a-z][a-z0-9_-]{0,31}`, except the reserved `system` and

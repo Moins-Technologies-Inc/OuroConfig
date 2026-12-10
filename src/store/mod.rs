@@ -8,13 +8,14 @@ mod repair;
 mod resolve;
 mod user;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::error::{ConfigError, ConfigWarning};
 use crate::fs::{FsOps, RealFs};
-use crate::key::{Explanation, KeyMeta, KeyPath, Rejected};
+use crate::key::{Entry, Explanation, KeyMeta, KeyPath, Layer, Rejected};
 use crate::section::{AppName, Erased, Registry, Section};
 use crate::trust::SystemRoot;
 use layers::{LayerFile, defaults_input, display_item};
@@ -148,6 +149,7 @@ pub enum RepairOutcome {
 pub struct Store {
     app: AppName,
     trust: Trust,
+    defaults: toml_edit::Table,
     merged: toml_edit::Table,
     provenance: BTreeMap<KeyPath, Vec<Prov>>,
     rejected: BTreeMap<KeyPath, Vec<Rejected>>,
@@ -178,7 +180,9 @@ impl Store {
         registry: &Registry,
     ) -> Result<(Self, Vec<ConfigWarning>), ConfigError> {
         let mut warnings = Vec::new();
-        let mut inputs = vec![defaults_input(registry)?];
+        let defaults_layer = defaults_input(registry)?;
+        let defaults = merge::merge(std::slice::from_ref(&defaults_layer), &BTreeSet::new()).table;
+        let mut inputs = vec![defaults_layer];
         let (mut files, strict) = match &opts.mode {
             Mode::User(dirs) => {
                 let found = user::collect(dirs, &mut warnings);
@@ -213,6 +217,7 @@ impl Store {
         let store = Self {
             app: opts.app,
             trust,
+            defaults,
             merged: resolved.merged.table,
             provenance: resolved.merged.provenance,
             rejected: resolved.rejected,
@@ -256,6 +261,54 @@ impl Store {
             shadowed: history,
             rejected,
             meta,
+        })
+    }
+
+    /// List effective entries in sorted key order, optionally filtered by `prefix` and/or
+    /// `changed_only` (semantic comparison against compiled defaults, `A-F2`/`B-F10`).
+    pub fn list<'a, 'p>(
+        &'a self,
+        prefix: Option<&'p KeyPath>,
+        changed_only: bool,
+    ) -> impl Iterator<Item = Entry<'a>> + use<'a, 'p> {
+        let mut keys: Vec<&'a KeyPath> = self
+            .provenance
+            .keys()
+            .filter(|k| prefix.is_none_or(|p| k.starts_with(p)))
+            .collect();
+        for meta_key in self.metas.keys() {
+            if prefix.is_some_and(|p| !meta_key.starts_with(p)) {
+                continue;
+            }
+            let has_in_prov = self
+                .provenance
+                .range((Bound::Included(meta_key), Bound::Unbounded))
+                .next()
+                .is_some_and(|(k, _)| k.starts_with(meta_key));
+            if !has_in_prov {
+                keys.push(meta_key);
+            }
+        }
+        keys.sort();
+        keys.into_iter().filter_map(move |key| {
+            let effective = item_at(&self.merged, key);
+            let default = item_at(&self.defaults, key);
+            let changed = !crate::types::items_semantically_equal(effective, default);
+            if changed_only && !changed {
+                return None;
+            }
+            let layer = self
+                .provenance
+                .get(key)
+                .and_then(|p| p.last())
+                .map_or(Layer::Defaults, |p| p.contribution.layer);
+            Some(Entry {
+                key,
+                value: effective.map(display_item),
+                layer,
+                changed,
+                meta: self.metas.get(key),
+            })
         })
     }
 
