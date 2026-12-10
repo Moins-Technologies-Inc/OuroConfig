@@ -10,7 +10,10 @@
 mod common;
 
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use common::{RecFs, chmod, my_gid, my_uid, precreate_lock_dir, tmp};
 use ouro_config::fs::{
@@ -290,27 +293,100 @@ fn discard_staged_preserve_refuses_foreign_owner() {
     assert!(stage_path.exists());
 }
 
-/// Review Delta NF3 (mutant D11): a non-regular FIFO entry is refused with `NotRegularFile`
-/// naming the exact target/stage `path` (`!is_committed()`) and kept on disk in both `remove`
-/// and `discard_staged`.
+/// Review Delta NF3 (mutant D11) / Issue #14: a non-regular FIFO entry is refused with
+/// `NotRegularFile` naming the exact target/stage `path` (`!is_committed()`) and kept on disk in
+/// both `remove` and `discard_staged`. Runs on a spawned thread bounded by `recv_timeout` so a
+/// future regression that opens the FIFO without `O_NONBLOCK` fails fast instead of hanging.
 #[test]
 fn remove_and_discard_staged_refuse_a_fifo_with_exact_path() {
-    let t = tmp();
-    let target_fifo = t.path().join("pipe.conf");
-    let stage_fifo = t.path().join(".a.toml.ouro-tx1.stage");
-    for p in [&target_fifo, &stage_fifo] {
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            p,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-            0,
-        )
-        .unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let t = tmp();
+        let target_fifo = t.path().join("pipe.conf");
+        let stage_fifo = t.path().join(".a.toml.ouro-tx1.stage");
+        for p in [&target_fifo, &stage_fifo] {
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                p,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+        }
+        let dir = Dir::open_user(&RealFs, t.path()).unwrap();
+
+        let err = remove(&RealFs, &dir, c"pipe.conf", &Expect::Any).unwrap_err();
+        assert!(!err.is_committed(), "{err:?}");
+        assert!(
+            matches!(
+                &err,
+                FsError::Unsafe {
+                    path,
+                    op: FsOp::Unlink,
+                    rule: FsUnsafeRule::NotRegularFile,
+                } if path == &target_fifo
+            ),
+            "{err:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&target_fifo)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+
+        let tx = TxId::new("tx1").unwrap();
+        let err = discard_staged(&RealFs, &dir, &tx, c"a.toml", OwnerSpec::Preserve).unwrap_err();
+        assert!(!err.is_committed(), "{err:?}");
+        assert!(
+            matches!(
+                &err,
+                FsError::Unsafe {
+                    path,
+                    op: FsOp::Unlink,
+                    rule: FsUnsafeRule::NotRegularFile,
+                } if path == &stage_fifo
+            ),
+            "{err:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&stage_fifo)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+
+        let _ = done_tx.send(());
+    });
+
+    match done_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(()) => handle.join().unwrap(),
+        Err(RecvTimeoutError::Disconnected) => {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+            panic!("FIFO guard worker exited without sending completion signal");
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            panic!("FIFO guard test timed out after 5s; implementation may have blocked on FIFO");
+        }
     }
+}
+
+/// Issue #14: a non-regular Unix-domain socket entry is refused with `NotRegularFile` naming the
+/// exact target/stage `path` (`!is_committed()`) and kept on disk in both `remove` and
+/// `discard_staged`.
+#[test]
+fn remove_and_discard_staged_refuse_a_unix_socket_with_exact_path() {
+    let t = tmp();
+    let target_sock = t.path().join("sock.conf");
+    let stage_sock = t.path().join(".a.toml.ouro-tx1.stage");
+    let _target_listener = UnixListener::bind(&target_sock).unwrap();
+    let _stage_listener = UnixListener::bind(&stage_sock).unwrap();
     let dir = Dir::open_user(&RealFs, t.path()).unwrap();
 
-    let err = remove(&RealFs, &dir, c"pipe.conf", &Expect::Any).unwrap_err();
+    let err = remove(&RealFs, &dir, c"sock.conf", &Expect::Any).unwrap_err();
     assert!(!err.is_committed(), "{err:?}");
     assert!(
         matches!(
@@ -319,15 +395,15 @@ fn remove_and_discard_staged_refuse_a_fifo_with_exact_path() {
                 path,
                 op: FsOp::Unlink,
                 rule: FsUnsafeRule::NotRegularFile,
-            } if path == &target_fifo
+            } if path == &target_sock
         ),
         "{err:?}"
     );
     assert!(
-        std::fs::symlink_metadata(&target_fifo)
+        std::fs::symlink_metadata(&target_sock)
             .unwrap()
             .file_type()
-            .is_fifo()
+            .is_socket()
     );
 
     let tx = TxId::new("tx1").unwrap();
@@ -340,15 +416,15 @@ fn remove_and_discard_staged_refuse_a_fifo_with_exact_path() {
                 path,
                 op: FsOp::Unlink,
                 rule: FsUnsafeRule::NotRegularFile,
-            } if path == &stage_fifo
+            } if path == &stage_sock
         ),
         "{err:?}"
     );
     assert!(
-        std::fs::symlink_metadata(&stage_fifo)
+        std::fs::symlink_metadata(&stage_sock)
             .unwrap()
             .file_type()
-            .is_fifo()
+            .is_socket()
     );
 }
 
