@@ -364,3 +364,41 @@ fn a_bad_lock_file_replanted_after_repair_is_refused_after_one_unlink() {
     assert_eq!(lock_unlinks.get(), 1, "at most one repair unlink");
     assert!(!t.path().join("a.toml").exists());
 }
+
+/// R4-1: when another process replaces a valid `.ouro.lock` with a fresh private file before every
+/// `still_named` check, `DirLock::acquire` retries stay within `LockPolicy::attempts()` and then
+/// fail closed with `FsError::Lock` (`WouldBlock`) instead of looping forever.
+#[test]
+fn a_lock_file_replaced_every_time_stops_at_the_policy_bound() {
+    let t = tmp();
+    let attempts = 3;
+    let staged = staged(&t, attempts);
+    let lock = put_lock(t.path(), 0o600, b"");
+    let fs = RecFs::default();
+    let dir = t.path().to_path_buf();
+    let seen = Rc::new(Cell::new(0usize));
+    let seen_hook = seen.clone();
+    fs.after_lock_ex(move |_| {
+        let count = seen_hook.get() + 1;
+        seen_hook.set(count);
+        assert!(
+            count <= attempts as usize + 2,
+            "DirLock::acquire retried past the policy bound ({count} > {attempts})"
+        );
+        put_lock(&dir, 0o600, b"");
+    });
+    match staged.commit(&fs, &Expect::Any) {
+        Err(FsError::Lock { path, op, source }) => {
+            assert_eq!((path, op), (lock, FsOp::Lock));
+            assert_eq!(source.kind(), std::io::ErrorKind::WouldBlock);
+        }
+        other => panic!("expected FsError::Lock(WouldBlock), got {other:?}"),
+    }
+    assert_eq!(
+        fs.lock_ex_count(),
+        attempts as usize,
+        "one flock per policy attempt"
+    );
+    assert_eq!(seen.get(), attempts as usize);
+    assert!(!t.path().join("a.toml").exists());
+}
