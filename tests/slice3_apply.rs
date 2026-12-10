@@ -22,6 +22,11 @@ use ouro_config::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 /// Mode enum for bare-string tests.
+#[cfg_attr(
+    feature = "schema",
+    derive(ouro_config::__private::schemars::JsonSchema),
+    schemars(crate = "ouro_config::__private::schemars")
+)]
 pub enum ModeChoice {
     /// Automatic mode.
     #[default]

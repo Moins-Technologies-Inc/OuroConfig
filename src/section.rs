@@ -52,6 +52,10 @@ pub trait Section:
     fn validate(&self, errors: &mut Vec<FieldError>);
     /// Declarative schema migrations for this namespace.
     fn migrations() -> &'static [Migration];
+    /// Generate the JSON Schema for this section, including doc comments, ranges, and `x-ouro`
+    /// metadata (feature `schema`).
+    #[cfg(feature = "schema")]
+    fn schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema;
 }
 
 /// Generic [`Section::FileView`] wrapper that walks down `S::NAMESPACE` (including dotted
@@ -145,6 +149,8 @@ pub struct SectionInfo {
     pub(crate) defaults: fn() -> Result<Table, ConfigError>,
     pub(crate) load: fn(&Table) -> Result<Erased, LoadError>,
     pub(crate) relocate: fn(&Document<String>) -> Result<(), Located>,
+    #[cfg(feature = "schema")]
+    pub(crate) schema: fn(&mut schemars::SchemaGenerator) -> schemars::Schema,
 }
 
 impl SectionInfo {
@@ -157,6 +163,8 @@ impl SectionInfo {
             defaults: defaults_of::<S>,
             load: load_of::<S>,
             relocate: relocate_of::<S>,
+            #[cfg(feature = "schema")]
+            schema: S::schema,
         }
     }
 }
