@@ -259,14 +259,7 @@ impl<'de, K: KeyEnum, T: Deserialize<'de>> Deserialize<'de> for EnumMap<K, T> {
                 let mut out = EnumMap::EMPTY;
                 while let Some(raw_key) = access.next_key::<String>()? {
                     let Some(&variant) = K::ALL.iter().find(|v| v.name() == raw_key) else {
-                        let expected = K::ALL
-                            .iter()
-                            .map(|v| v.name())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        return Err(serde::de::Error::custom(format!(
-                            "unknown variant `{raw_key}`, expected one of: {expected}"
-                        )));
+                        return Err(serde::de::Error::custom("unknown variant"));
                     };
                     if out.contains_key(variant) {
                         return Err(serde::de::Error::duplicate_field(variant.name()));

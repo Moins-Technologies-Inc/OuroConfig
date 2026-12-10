@@ -71,7 +71,7 @@ ouro_config::section! {
         /// Role overrides.
         surfaces: EnumMap<Role, SurfaceRender> = EnumMap::EMPTY, reload = hot, ui = group;
         /// Opaque plugin settings.
-        extra: DynamicTable = DynamicTable::new(), reload = hot;
+        extra: DynamicTable = DynamicTable::new(), reload = hot, sensitive;
     }
 }
 
@@ -106,7 +106,7 @@ fn section_key_meta_has_advanced_sensitive_and_slider_step() {
     assert!(keys[2].advanced);
     assert!(!keys[2].sensitive);
 
-    assert!(keys.iter().all(|k| !k.sensitive));
+    assert!(keys.iter().all(|k| k.sensitive == (k.name == "extra")));
 }
 
 #[test]

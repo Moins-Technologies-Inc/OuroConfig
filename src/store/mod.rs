@@ -1,21 +1,28 @@
 //! The layered store: [`Store::open`] in [`Trust::User`] or fail-closed [`Trust::System`],
-//! typed [`Store::get`], [`Store::explain`] provenance and confirmed [`Store::repair`].
+//! typed [`Store::get`], [`Store::explain`] provenance, [`Store::list`] and confirmed
+//! [`Store::repair`].
 
 pub(crate) mod dirs;
 pub(crate) mod layers;
 mod merge;
+mod migrate;
 mod repair;
 mod resolve;
 mod user;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::error::{ConfigError, ConfigWarning};
 use crate::fs::{FsOps, RealFs};
-use crate::key::{Entry, Explanation, KeyMeta, KeyPath, Layer, Rejected};
+use crate::key::{Contribution, Entry, Explanation, KeyMeta, KeyPath, Layer, Rejected};
+use crate::secret::{
+    REDACTED, is_key_sensitive, redact_diagnostic, redact_item_for_display, redact_key_path,
+    redact_source,
+};
 use crate::section::{AppName, Erased, Registry, Section};
 use crate::trust::SystemRoot;
 use layers::{LayerFile, defaults_input, display_item};
@@ -39,12 +46,14 @@ pub enum Trust {
 
 /// How to open a store: application name plus the User layout or the System root.
 ///
+/// Hand-written [`fmt::Debug`] delegates to [`ConfigDirs`]'s redacting `Debug` (PROVISIONAL
+/// Option A of `OQ-8`).
+///
 /// ```
 /// use ouro_config::{ConfigDirs, OpenOptions, Trust};
 /// let opts = OpenOptions::user(ouro_config::app_name!("demo"), ConfigDirs::under(std::path::Path::new("/nonexistent")));
 /// assert_eq!(opts.trust(), Trust::User);
 /// ```
-#[derive(Debug)]
 pub struct OpenOptions {
     app: AppName,
     mode: Mode,
@@ -55,6 +64,15 @@ pub struct OpenOptions {
 enum Mode {
     User(ConfigDirs),
     System(SystemRoot),
+}
+
+impl fmt::Debug for OpenOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenOptions")
+            .field("app", &self.app)
+            .field("mode", &self.mode)
+            .finish()
+    }
 }
 
 impl OpenOptions {
@@ -108,7 +126,10 @@ pub enum WritableLayer {
 }
 
 /// What [`Store::repair`] would do, shown to the user before confirmation (owner rule D5).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Hand-written [`fmt::Debug`] summarises `contents` as `<redacted N bytes>` so config file
+/// contents never leak via `{:?}` (PROVISIONAL Option A of `OQ-8`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct RepairPlan {
     /// File to regenerate.
     pub path: PathBuf,
@@ -118,6 +139,19 @@ pub struct RepairPlan {
     pub contents: String,
     /// One line per problem.
     pub reasons: Vec<String>,
+}
+
+impl fmt::Debug for RepairPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let summary = format!("<redacted {} bytes>", self.contents.len());
+        let safe_reasons: Vec<String> = self.reasons.iter().map(|r| redact_diagnostic(r)).collect();
+        f.debug_struct("RepairPlan")
+            .field("path", &self.path)
+            .field("backup", &self.backup)
+            .field("contents", &summary)
+            .field("reasons", &safe_reasons)
+            .finish()
+    }
 }
 
 /// Result of [`Store::repair`].
@@ -155,6 +189,10 @@ pub struct Store {
     rejected: BTreeMap<KeyPath, Vec<Rejected>>,
     sections: BTreeMap<&'static str, Erased>,
     metas: BTreeMap<KeyPath, KeyMeta>,
+    sensitive_ns: BTreeSet<&'static str>,
+    sensitive_keys: BTreeSet<KeyPath>,
+    known_keys: BTreeSet<KeyPath>,
+    display_keys: BTreeMap<KeyPath, KeyPath>,
     files: Vec<LayerFile>,
 }
 
@@ -167,25 +205,48 @@ impl Store {
         Self::open_with(&RealFs, opts, registry)
     }
 
-    /// Read every layer, merge `defaults < preset < profile < host < system|user < runtime`,
-    /// deserialise and validate each registered namespace.
+    /// Read every layer, run in-memory migrations, merge `defaults < preset < profile < host <
+    /// system|user < runtime`, deserialise and validate each registered namespace.
     ///
     /// User trust: a broken file or value yields a [`ConfigWarning::Broken`] and is skipped, so
     /// lower layers keep their values. System trust: every trust violation, missing required
-    /// file, syntax error, type error, invalid value or (with `config.strict`) unknown key
-    /// fails with an error; there is no fallback to defaults (E16).
+    /// file, syntax error, type error, invalid value, migration failure or (with `config.strict`)
+    /// unknown key fails with an error; there is no fallback to defaults (E16).
     pub fn open_with<F: FsOps>(
         fs: &F,
         opts: &OpenOptions,
         registry: &Registry,
     ) -> Result<(Self, Vec<ConfigWarning>), ConfigError> {
         let mut warnings = Vec::new();
+        let mut metas = BTreeMap::new();
+        let mut sensitive_ns = BTreeSet::new();
+        let mut sensitive_keys = BTreeSet::new();
+        let mut known_keys = BTreeSet::new();
+        for s in registry.sections() {
+            for m in (s.keys)() {
+                let kp = KeyPath::field(s.namespace, m.name);
+                if m.sensitive {
+                    sensitive_ns.insert(s.namespace);
+                    sensitive_keys.insert(kp.clone());
+                }
+                known_keys.insert(kp.clone());
+                metas.insert(kp, *m);
+            }
+        }
+
         let defaults_layer = defaults_input(registry)?;
         let defaults = merge::merge(std::slice::from_ref(&defaults_layer), &BTreeSet::new()).table;
         let mut inputs = vec![defaults_layer];
         let (mut files, strict) = match &opts.mode {
             Mode::User(dirs) => {
-                let found = user::collect(dirs, &mut warnings);
+                let found = user::collect(
+                    dirs,
+                    registry,
+                    &sensitive_ns,
+                    &sensitive_keys,
+                    &known_keys,
+                    &mut warnings,
+                );
                 inputs.extend(found.inputs);
                 (found.files, found.bootstrap.strict)
             }
@@ -196,17 +257,40 @@ impl Store {
             }
         };
         let trust = opts.trust();
-        let resolved =
-            resolve::resolve(registry, &inputs, trust, strict, &mut warnings, &mut files)?;
-        let metas = registry
-            .sections()
-            .iter()
-            .flat_map(|s| {
-                (s.keys)()
-                    .iter()
-                    .map(move |m| (KeyPath::field(s.namespace, m.name), *m))
-            })
-            .collect();
+        let mig = migrate::apply_layer_migrations(
+            registry,
+            &mut inputs,
+            trust,
+            &sensitive_ns,
+            &sensitive_keys,
+            &known_keys,
+            &mut warnings,
+            &mut files,
+        )?;
+        let resolved = resolve::resolve(
+            registry,
+            &inputs,
+            trust,
+            strict,
+            &mig.newer_namespaces,
+            mig.rejected,
+            &sensitive_ns,
+            &sensitive_keys,
+            &known_keys,
+            &metas,
+            &mut warnings,
+            &mut files,
+        )?;
+
+        let mut display_keys = BTreeMap::new();
+        for k in resolved.merged.provenance.keys() {
+            let safe = redact_key_path(k, &sensitive_ns, &sensitive_keys, &known_keys);
+            display_keys.insert(k.clone(), safe);
+        }
+        for k in metas.keys() {
+            display_keys.entry(k.clone()).or_insert_with(|| k.clone());
+        }
+
         tracing::info!(
             app = opts.app.as_str(),
             trust = ?trust,
@@ -223,6 +307,10 @@ impl Store {
             rejected: resolved.rejected,
             sections: resolved.sections,
             metas,
+            sensitive_ns,
+            sensitive_keys,
+            known_keys,
+            display_keys,
             files,
         };
         Ok((store, warnings))
@@ -238,24 +326,85 @@ impl Store {
             })
     }
 
-    /// Effective value of `key`, the winning layer with file and `line:col`, every shadowed
-    /// value, refused values and the key's declaration.
-    pub fn explain(&self, key: &KeyPath) -> Result<Explanation, ConfigError> {
+    /// Whether `key`'s value is allowed to be shown unredacted (registered key or under a
+    /// registered non-sensitive field, and neither `key` nor any ancestor is `sensitive`).
+    fn is_value_visible(&self, key: &KeyPath) -> bool {
+        if is_key_sensitive(key, &self.sensitive_keys) {
+            return false;
+        }
+        self.known_keys
+            .iter()
+            .any(|k| key == k || key.starts_with(k))
+    }
+
+    /// Format `item` at `key` according to E228 redaction rules.
+    fn format_value(&self, key: &KeyPath, item: &toml_edit::Item, show_sensitive: bool) -> String {
+        if self.is_value_visible(key) {
+            redact_item_for_display(item)
+        } else if show_sensitive {
+            display_item(item)
+        } else {
+            REDACTED.to_owned()
+        }
+    }
+
+    /// Format a `Contribution` for `key` according to E228 redaction rules.
+    fn format_contribution(
+        &self,
+        key: &KeyPath,
+        prov: &Prov,
+        show_sensitive: bool,
+    ) -> Contribution {
+        let contrib = &prov.contribution;
+        let safe_source = redact_source(&contrib.source, &self.sensitive_ns, &self.sensitive_keys);
+        let value = self.format_value(key, &prov.item, show_sensitive);
+        Contribution {
+            layer: contrib.layer,
+            source: safe_source,
+            line: contrib.line,
+            col: contrib.col,
+            value,
+        }
+    }
+
+    /// Internal `explain` supporting `--show-sensitive` (OQ-2 Option A: kept `pub(crate)`).
+    pub(crate) fn explain_with(
+        &self,
+        key: &KeyPath,
+        show_sensitive: bool,
+    ) -> Result<Explanation, ConfigError> {
         let meta = self.metas.get(key).copied();
-        let value = item_at(&self.merged, key).map(display_item);
+        let value =
+            item_at(&self.merged, key).map(|item| self.format_value(key, item, show_sensitive));
         let rejected = self.rejected.get(key).cloned().unwrap_or_default();
-        let mut history: Vec<_> = self
+        let mut history: Vec<Contribution> = self
             .provenance
             .get(key)
-            .map(|p| p.iter().map(|p| p.contribution.clone()).collect())
+            .map(|p| {
+                p.iter()
+                    .map(|p| self.format_contribution(key, p, show_sensitive))
+                    .collect()
+            })
             .unwrap_or_default();
         if meta.is_none() && value.is_none() && history.is_empty() && rejected.is_empty() {
-            return Err(ConfigError::UnknownKey { key: key.clone() });
+            return Err(ConfigError::UnknownKey {
+                key: redact_key_path(
+                    key,
+                    &self.sensitive_ns,
+                    &self.sensitive_keys,
+                    &self.known_keys,
+                ),
+            });
         }
         let winner = history.pop();
         history.reverse();
         Ok(Explanation {
-            key: key.clone(),
+            key: redact_key_path(
+                key,
+                &self.sensitive_ns,
+                &self.sensitive_keys,
+                &self.known_keys,
+            ),
             value,
             winner,
             shadowed: history,
@@ -264,8 +413,15 @@ impl Store {
         })
     }
 
+    /// Effective value of `key`, the winning layer with file and `line:col`, every shadowed
+    /// value, refused values and the key's declaration (redacting sensitive and unknown keys).
+    pub fn explain(&self, key: &KeyPath) -> Result<Explanation, ConfigError> {
+        self.explain_with(key, false)
+    }
+
     /// List effective entries in sorted key order, optionally filtered by `prefix` and/or
-    /// `changed_only` (semantic comparison against compiled defaults, `A-F2`/`B-F10`).
+    /// `changed_only` (semantic comparison against compiled defaults, `A-F2`/`B-F10`), with
+    /// sensitive and unregistered values redacted (E228).
     pub fn list<'a, 'p>(
         &'a self,
         prefix: Option<&'p KeyPath>,
@@ -302,9 +458,10 @@ impl Store {
                 .get(key)
                 .and_then(|p| p.last())
                 .map_or(Layer::Defaults, |p| p.contribution.layer);
+            let shown_key = self.display_keys.get(key).unwrap_or(key);
             Some(Entry {
-                key,
-                value: effective.map(display_item),
+                key: shown_key,
+                value: effective.map(|item| self.format_value(key, item, false)),
                 layer,
                 changed,
                 meta: self.metas.get(key),
@@ -336,7 +493,9 @@ impl Store {
     /// Regenerate a broken layer file only after `confirm` says yes, always backing it up first
     /// (owner rule D5, E16): the current bytes go to `<file>.bak-<unix>` (`0600`,
     /// `Expect::Absent`), then the regenerated file replaces the original under a fingerprint
-    /// CAS. System trust is never repaired ([`ConfigError::ReadOnlyTrust`]).
+    /// CAS. System trust is never repaired ([`ConfigError::ReadOnlyTrust`]), and any file
+    /// containing a newer-than-binary namespace fails with [`ConfigError::NewerVersion`] before
+    /// `confirm` is invoked.
     pub fn repair_with<F: FsOps>(
         &self,
         fs: &F,

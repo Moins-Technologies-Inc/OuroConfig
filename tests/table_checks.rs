@@ -71,11 +71,11 @@ fn user_trust_warns_and_falls_back_to_the_lower_layer() {
         .iter()
         .filter_map(|w| match w {
             ConfigWarning::Broken {
-                layer, key, reason, ..
+                layer, key, kind, ..
             } => Some((
                 *layer,
                 key.as_ref().map(ToString::to_string),
-                reason.clone(),
+                kind.to_string(),
             )),
             _ => None,
         })
@@ -87,7 +87,7 @@ fn user_trust_warns_and_falls_back_to_the_lower_layer() {
             key.as_deref().is_some_and(|k| k.starts_with("tc.m.")),
             "{broken:?}"
         );
-        assert!(reason.contains("at most one entry"), "{broken:?}");
+        assert!(reason.contains("invalid value"), "{broken:?}");
     }
 }
 

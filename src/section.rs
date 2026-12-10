@@ -1,14 +1,18 @@
 //! The [`Section`] trait, the type-erased [`Registry`] and application names ([`AppName`]).
 
 use std::any::Any;
+use std::fmt;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use serde::Serialize;
-use serde::de::DeserializeOwned;
-use toml_edit::{DocumentMut, Table};
+use serde::de::{Deserialize, DeserializeOwned, Deserializer, IgnoredAny, MapAccess, Visitor};
+use toml_edit::{Document, DocumentMut, Table};
 
-use crate::error::{ConfigError, FieldError};
+use crate::error::{ConfigError, DecodeErrorKind, FieldError};
 use crate::key::KeyMeta;
+use crate::migration::Migration;
+use crate::toml::{Located, classify_de_error, from_document};
 
 /// A typed configuration namespace. Implemented only by [`crate::section!`] (R6): the store is
 /// generic over sections, and the macro is the single place a key, its default and its doc live.
@@ -23,10 +27,14 @@ use crate::key::KeyMeta;
 /// impl ouro_config::Section for Manual {
 ///     const NAMESPACE: &'static str = "manual";
 ///     const VERSION: u32 = 1;
+///     type FileView = Manual;
 ///     fn keys() -> &'static [ouro_config::KeyMeta] {
 ///         &[]
 ///     }
 ///     fn validate(&self, _errors: &mut Vec<ouro_config::FieldError>) {}
+///     fn migrations() -> &'static [ouro_config::Migration] {
+///         &[]
+///     }
 /// }
 /// ```
 pub trait Section:
@@ -36,10 +44,82 @@ pub trait Section:
     const NAMESPACE: &'static str;
     /// Schema version of the namespace.
     const VERSION: u32;
+    /// Per-file deserialisation view used for error relocation (CORE-003 step 4).
+    type FileView: DeserializeOwned;
     /// Metadata of every key, in declaration order.
     fn keys() -> &'static [KeyMeta];
     /// Push every rule violation (declared `range`, `check` functions) onto `errors`.
     fn validate(&self, errors: &mut Vec<FieldError>);
+    /// Declarative schema migrations for this namespace.
+    fn migrations() -> &'static [Migration];
+}
+
+/// Generic [`Section::FileView`] wrapper that walks down `S::NAMESPACE` (including dotted
+/// namespaces like `"modules.wifi"`) inside a single layer [`Document`] and deserialises `S`
+/// with `#[serde(default)]`, preserving exact `toml_edit` error spans for step-4 relocation.
+#[doc(hidden)]
+pub struct NamespaceFileView<S: Section>(PhantomData<S>);
+
+impl<'de, S: Section> Deserialize<'de> for NamespaceFileView<S> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let segs: Vec<&'static str> = S::NAMESPACE.split('.').collect();
+        deserializer.deserialize_map(PathVisitor::<S> {
+            segs: &segs,
+            _marker: PhantomData,
+        })?;
+        Ok(Self(PhantomData))
+    }
+}
+
+struct PathVisitor<'a, S: Section> {
+    segs: &'a [&'static str],
+    _marker: PhantomData<S>,
+}
+
+impl<'de, S: Section> Visitor<'de> for PathVisitor<'_, S> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a configuration table")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<(), A::Error> {
+        let Some((&target, rest)) = self.segs.split_first() else {
+            while access.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            return Ok(());
+        };
+        while let Some(key) = access.next_key::<String>()? {
+            if key == target {
+                if rest.is_empty() {
+                    let _: S = access.next_value()?;
+                } else {
+                    access.next_value_seed(NestedSeed::<S> {
+                        segs: rest,
+                        _marker: PhantomData,
+                    })?;
+                }
+            } else {
+                let _: IgnoredAny = access.next_value()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct NestedSeed<'a, S: Section> {
+    segs: &'a [&'static str],
+    _marker: PhantomData<S>,
+}
+
+impl<'de, S: Section> serde::de::DeserializeSeed<'de> for NestedSeed<'_, S> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(PathVisitor::<S> {
+            segs: self.segs,
+            _marker: PhantomData,
+        })
+    }
 }
 
 /// A deserialised section, type-erased for the registry.
@@ -48,8 +128,8 @@ pub(crate) type Erased = Arc<dyn Any + Send + Sync>;
 /// Why a namespace table did not produce a section.
 #[derive(Debug)]
 pub(crate) enum LoadError {
-    /// Type mismatch, invalid enum value, ...
-    Deserialize(String),
+    /// Type mismatch, invalid enum value, invalid secret ref, ...
+    Deserialize(DecodeErrorKind),
     /// Deserialised, but [`Section::validate`] failed.
     Invalid(Vec<FieldError>),
 }
@@ -59,18 +139,24 @@ pub(crate) enum LoadError {
 #[derive(Clone, Copy)]
 pub struct SectionInfo {
     pub(crate) namespace: &'static str,
+    pub(crate) version: u32,
     pub(crate) keys: fn() -> &'static [KeyMeta],
+    pub(crate) migrations: fn() -> &'static [Migration],
     pub(crate) defaults: fn() -> Result<Table, ConfigError>,
     pub(crate) load: fn(&Table) -> Result<Erased, LoadError>,
+    pub(crate) relocate: fn(&Document<String>) -> Result<(), Located>,
 }
 
 impl SectionInfo {
     fn of<S: Section>() -> Self {
         Self {
             namespace: S::NAMESPACE,
+            version: S::VERSION,
             keys: S::keys,
+            migrations: S::migrations,
             defaults: defaults_of::<S>,
             load: load_of::<S>,
+            relocate: relocate_of::<S>,
         }
     }
 }
@@ -86,17 +172,17 @@ pub fn __section_info<S: Section>() -> SectionInfo {
 fn defaults_of<S: Section>() -> Result<Table, ConfigError> {
     toml_edit::ser::to_document(&S::default())
         .map(DocumentMut::into_table)
-        .map_err(|e| ConfigError::Defaults {
+        .map_err(|_| ConfigError::Defaults {
             namespace: S::NAMESPACE,
-            message: e.to_string(),
+            kind: DecodeErrorKind::InvalidDefault,
         })
 }
 
 /// Deserialise and validate `S` from its merged namespace table.
 fn load_of<S: Section>(table: &Table) -> Result<Erased, LoadError> {
     let doc = DocumentMut::from(table.clone());
-    let value: S =
-        toml_edit::de::from_document(doc).map_err(|e| LoadError::Deserialize(one_line(&e)))?;
+    let value: S = toml_edit::de::from_document(doc)
+        .map_err(|e| LoadError::Deserialize(classify_de_error(&e)))?;
     let mut errors = Vec::new();
     value.validate(&mut errors);
     if errors.is_empty() {
@@ -106,14 +192,9 @@ fn load_of<S: Section>(table: &Table) -> Result<Erased, LoadError> {
     }
 }
 
-/// A deserializer message on one line (toml_edit appends a context block after a newline).
-fn one_line(err: &toml_edit::de::Error) -> String {
-    err.message()
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_owned()
+/// Attempt to deserialise `S::FileView` from a single layer document to locate an error.
+fn relocate_of<S: Section>(doc: &Document<String>) -> Result<(), Located> {
+    from_document::<S::FileView>(doc.clone()).map(|_| ())
 }
 
 /// The sections a binary knows. Built with [`Registry::builder`] or [`crate::registry!`]; the

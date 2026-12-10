@@ -13,6 +13,7 @@ use crate::key::{Contribution, KeyPath};
 pub(crate) struct Prov {
     pub(crate) input: usize,
     pub(crate) contribution: Contribution,
+    pub(crate) item: Item,
 }
 
 /// The merged table and, per leaf key, the accepted contributions from lowest to highest.
@@ -49,6 +50,7 @@ pub(crate) fn merge(inputs: &[LayerInput], excluded: &BTreeSet<(usize, KeyPath)>
                 .push(Prov {
                     input: index,
                     contribution: input.contribution(leaf),
+                    item: leaf.item.clone(),
                 });
         }
     }

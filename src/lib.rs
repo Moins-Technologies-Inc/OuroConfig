@@ -40,11 +40,6 @@ assert_eq!(why.winner.map(|w| (w.layer, w.line)), Some((ouro_config::Layer::User
 #[cfg(not(target_os = "linux"))]
 compile_error!("ouro-config supports Linux only (owner rule Q6)");
 
-// Review B-m9: `fixture-root` lets a caller pick the trusted uid of System trust and the root
-// of privileged writes. It exists for this crate's tests (debug builds); a release build of
-// any graph that enables it, through feature unification or otherwise, does not compile.
-// Review R2-3: "release" means no debug assertions or a release-profile build (`build.rs`),
-// so forcing debug assertions on in the release profile does not lift the refusal.
 #[cfg(all(
     feature = "fixture-root",
     any(not(debug_assertions), ouro_config_release_profile)
@@ -72,9 +67,18 @@ mod key;
 #[cfg(feature = "store")]
 mod macros;
 #[cfg(feature = "store")]
+mod macros_type;
+#[cfg(feature = "store")]
+mod migration;
+#[cfg(feature = "store")]
+mod secret;
+#[cfg(feature = "store")]
 mod section;
 #[cfg(feature = "store")]
 mod store;
+#[cfg(feature = "store")]
+#[path = "toml_util.rs"]
+pub mod toml;
 #[cfg(feature = "store")]
 mod trust;
 #[cfg(feature = "store")]
@@ -83,15 +87,23 @@ mod types;
 #[cfg(feature = "store")]
 pub use builtin::{ConfigSection, LayersConfig};
 #[cfg(feature = "store")]
-pub use error::{ConfigError, ConfigWarning, FieldError, FieldErrorKind, Location, TrustRule};
+pub use error::{
+    ConfigError, ConfigWarning, DecodeErrorKind, FieldError, FieldErrorKind, Location, TrustRule,
+};
 #[cfg(feature = "store")]
 pub use key::{
     Contribution, Entry, Explanation, KeyMeta, KeyPath, Layer, Rejected, Reload, Source, UiHint,
 };
 #[cfg(feature = "store")]
+pub use migration::{Migration, MigrationError, MigrationOp, apply_migrations};
+#[cfg(feature = "store")]
+pub use secret::{NonSecret, SecretRef};
+#[cfg(feature = "store")]
 pub use section::{AppName, Registry, RegistryBuilder, Section};
 #[cfg(feature = "store")]
 pub use store::{ConfigDirs, OpenOptions, RepairOutcome, RepairPlan, Store, Trust, WritableLayer};
+#[cfg(feature = "store")]
+pub use toml::{Located, TomlFileError};
 #[cfg(feature = "store")]
 pub use trust::SystemRoot;
 #[cfg(feature = "store")]
@@ -104,10 +116,20 @@ pub mod __private {
     pub use serde;
     pub use toml_edit;
 
-    pub use crate::section::{__section_info as section_info, SectionInfo};
+    pub use crate::section::{__section_info as section_info, NamespaceFileView, SectionInfo};
 
     /// Seal of [`crate::Section`]: implemented by [`crate::section!`] only (R6).
     pub trait Sealed {}
+
+    /// Compile-time check invoked by [`crate::section!`] and [`crate::section_type!`] on every
+    /// field not marked `, sensitive` (E228).
+    pub const fn assert_non_secret<T: crate::NonSecret>() {}
+
+    /// Redact a [`crate::FieldError`] produced by `validate()` (E228).
+    #[must_use]
+    pub fn redact_field_error(err: crate::FieldError, is_sensitive: bool) -> crate::FieldError {
+        crate::error::redact_field_error(err, is_sensitive)
+    }
 
     /// Compile-time invariant check invoked by [`crate::section!`].
     pub const fn check_section_invariants(version: u32, keys: &[crate::KeyMeta]) {
@@ -153,7 +175,6 @@ pub mod __private {
         }
     }
 
-    /// Whether `text` contains only ASCII whitespace (or is empty).
     const fn is_blank(text: &str) -> bool {
         let mut rest = text.as_bytes();
         while let [b, tail @ ..] = rest {
@@ -165,7 +186,6 @@ pub mod __private {
         true
     }
 
-    /// Constant-time-free byte-slice equality in `const` context.
     const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
         if a.len() != b.len() {
             return false;
