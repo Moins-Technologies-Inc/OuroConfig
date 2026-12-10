@@ -44,6 +44,19 @@ pub struct Root {
 
 impl Root {
     /// Open the system root `/` (`RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Io`] or [`FsError::Permission`] if opening `/` fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::fs::{RealFs, Root};
+    /// let root = Root::system(&RealFs)?;
+    /// assert_eq!(root.display_root(), std::path::Path::new("/"));
+    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// ```
     pub fn system<F: FsOps>(fs: &F) -> Result<Self, FsError> {
         let fd = fs
             .openat2(
@@ -65,6 +78,20 @@ impl Root {
     /// Only with feature `fixture-root` (enabled through dev-dependencies; never in a shipped
     /// package). Symlinked ancestors of the fixture itself are followed; everything resolved
     /// beneath it is not.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Unsafe`] if `path` is not absolute, or [`FsError::Io`] on OS errors.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::fs::{RealFs, Root};
+    /// let tmp = tempfile::tempdir()?;
+    /// let root = Root::fixture(&RealFs, tmp.path())?;
+    /// assert_eq!(root.display_root(), tmp.path());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[cfg(feature = "fixture-root")]
     pub fn fixture<F: FsOps>(fs: &F, path: &Path) -> Result<Self, FsError> {
         let c_path = absolute_cstring(path, FsOp::OpenRoot)?;
@@ -84,12 +111,31 @@ impl Root {
     }
 
     /// Borrow the root directory descriptor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::AsRawFd;
+    /// use ouro_config::fs::{RealFs, Root};
+    /// let root = Root::system(&RealFs)?;
+    /// assert!(root.as_fd().as_raw_fd() >= 0);
+    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// ```
     #[must_use]
     pub fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
     }
 
     /// Path of this root for diagnostics (`/` or the fixture path).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::fs::{RealFs, Root};
+    /// let root = Root::system(&RealFs)?;
+    /// assert_eq!(root.display_root(), std::path::Path::new("/"));
+    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// ```
     #[must_use]
     pub fn display_root(&self) -> &Path {
         &self.display_path
@@ -375,12 +421,33 @@ impl Dir {
     }
 
     /// Borrow the directory descriptor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::AsRawFd;
+    /// use ouro_config::fs::{Dir, RealFs};
+    /// let tmp = tempfile::tempdir()?;
+    /// let dir = Dir::open_user(&RealFs, tmp.path())?;
+    /// assert!(dir.as_fd().as_raw_fd() >= 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
     }
 
     /// Path of this directory for diagnostics and errors.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::fs::{Dir, RealFs};
+    /// let tmp = tempfile::tempdir()?;
+    /// let dir = Dir::open_user(&RealFs, tmp.path())?;
+    /// assert_eq!(dir.path(), tmp.path());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -403,6 +470,16 @@ impl Dir {
     }
 
     /// The lock policy of this handle ([`LockPolicy::default`] unless set).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::fs::{Dir, LockPolicy, RealFs};
+    /// let tmp = tempfile::tempdir()?;
+    /// let dir = Dir::open_user(&RealFs, tmp.path())?;
+    /// assert_eq!(dir.lock_policy(), LockPolicy::default());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn lock_policy(&self) -> LockPolicy {
         self.lock
@@ -410,6 +487,16 @@ impl Dir {
 
     /// What was checked about this directory's chain (review B-M3), and so which lock its
     /// writes take (review B-M1).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::fs::{Dir, DirTrust, RealFs};
+    /// let tmp = tempfile::tempdir()?;
+    /// let dir = Dir::open_user(&RealFs, tmp.path())?;
+    /// assert_eq!(dir.trust(), DirTrust::User);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn trust(&self) -> DirTrust {
         match &self.kind {
@@ -557,7 +644,7 @@ pub(crate) fn join(dir: &Dir, name: &CStr) -> PathBuf {
         .join(std::ffi::OsStr::from_bytes(name.to_bytes()))
 }
 
-/// Modes for the components [`walk_trusted`] creates ([`LockDir::open`]).
+/// Modes for the components [`walk_trusted`] creates ([`LockDir::system`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WalkCreate {
     /// Mode of created intermediate components.

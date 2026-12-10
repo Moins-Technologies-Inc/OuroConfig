@@ -153,6 +153,20 @@ pub struct TxId(String);
 
 impl TxId {
     /// Validate `raw` against `[a-z0-9]{1,32}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::InvalidTxId`] if `raw` is empty, longer than 32 bytes, or contains
+    /// characters outside `[a-z0-9]`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::fs::TxId;
+    /// assert_eq!(TxId::new("tx42")?.as_str(), "tx42");
+    /// assert!(TxId::new("../bad").is_err());
+    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// ```
     pub fn new(raw: &str) -> Result<Self, FsError> {
         let valid = !raw.is_empty()
             && raw.len() <= 32
@@ -169,6 +183,15 @@ impl TxId {
     }
 
     /// The id.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::fs::TxId;
+    /// let id = TxId::new("a1")?;
+    /// assert_eq!(id.as_str(), "a1");
+    /// # Ok::<(), ouro_config::fs::FsError>(())
+    /// ```
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -257,6 +280,24 @@ impl Staged {
     /// [`FsError::CommittedUnverified`] (review B-M2): the target holds the new bytes. A
     /// non-Ouro writer can still race between the re-check and `renameat` (no kernel
     /// compare-and-rename); that window is documented, not gated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Conflict`] / [`FsError::Exists`] / [`FsError::NotFound`] if `expect`
+    /// fails, [`FsError::Unsafe`] if the temp file was altered, or
+    /// [`FsError::CommittedUnverified`] if a post-rename step fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::fs::{Dir, Expect, RealFs, StageTag, WriteOpts, stage};
+    /// let tmp = tempfile::tempdir()?;
+    /// let dir = Dir::open_user(&RealFs, tmp.path())?;
+    /// let staged = stage(&RealFs, &dir, c"cfg.toml", b"a = 1\n", &WriteOpts::default(), StageTag::Random)?;
+    /// let committed = staged.commit(&RealFs, &Expect::Any)?;
+    /// assert!(committed.durable);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn commit<F: FsOps>(mut self, fs: &F, expect: &Expect) -> Result<Committed, FsError> {
         let result = self.commit_locked(fs, expect);
         if let Some(marker) = &self.marker {
@@ -363,6 +404,22 @@ impl Staged {
     }
 
     /// Unlink the temp file (both tags), then the live marker of a [`StageTag::Random`] temp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Io`] or [`FsError::NotFound`] if unlinking the temp file fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::fs::{Dir, RealFs, StageTag, WriteOpts, stage};
+    /// let tmp = tempfile::tempdir()?;
+    /// let dir = Dir::open_user(&RealFs, tmp.path())?;
+    /// let staged = stage(&RealFs, &dir, c"cfg.toml", b"a = 1\n", &WriteOpts::default(), StageTag::Random)?;
+    /// staged.abort(&RealFs)?;
+    /// assert!(!tmp.path().join("cfg.toml").exists());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn abort<F: FsOps>(mut self, fs: &F) -> Result<(), FsError> {
         self.done = true;
         let result = fs
@@ -375,6 +432,18 @@ impl Staged {
     }
 
     /// Name of the temp file inside the directory (for the CORE-009 journal).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::fs::{Dir, RealFs, StageTag, WriteOpts, stage};
+    /// let tmp = tempfile::tempdir()?;
+    /// let dir = Dir::open_user(&RealFs, tmp.path())?;
+    /// let staged = stage(&RealFs, &dir, c"cfg.toml", b"a = 1\n", &WriteOpts::default(), StageTag::Random)?;
+    /// assert!(staged.temp_name().to_str()?.contains("cfg.toml"));
+    /// staged.abort(&RealFs)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn temp_name(&self) -> &CStr {
         &self.temp_name

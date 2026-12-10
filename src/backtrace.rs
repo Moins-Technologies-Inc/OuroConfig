@@ -18,6 +18,13 @@ pub struct DevBacktrace {
 
 impl DevBacktrace {
     /// Capture a backtrace when enabled, or return the zero-sized marker.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let bt = ouro_config::DevBacktrace::capture();
+    /// assert!(!format!("{bt:?}").is_empty());
+    /// ```
     #[must_use]
     pub fn capture() -> Self {
         Self {

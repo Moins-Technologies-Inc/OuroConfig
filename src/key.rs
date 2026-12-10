@@ -23,6 +23,21 @@ pub struct KeyPath {
 impl KeyPath {
     /// Parse `raw`: bare segments `[A-Za-z0-9_-]+` or `"quoted"` segments (`\"` and `\\`
     /// escapes), joined by `.`; no whitespace, no empty segment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidKeyPath`] when `raw` is empty, has an empty segment,
+    /// an unclosed quote, or a disallowed character outside quotes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::KeyPath;
+    /// let key = KeyPath::parse("render.max_fps")?;
+    /// assert_eq!(key.segments(), ["render", "max_fps"]);
+    /// assert!(KeyPath::parse("render..max_fps").is_err());
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
         let invalid = || ConfigError::InvalidKeyPath {
             raw: raw.to_owned(),
@@ -69,6 +84,14 @@ impl KeyPath {
     }
 
     /// Key path from already split segments (no validation).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::KeyPath;
+    /// let key = KeyPath::from_segments(["modules", "a.b", "enabled"]);
+    /// assert_eq!(key.to_string(), r#"modules."a.b".enabled"#);
+    /// ```
     #[must_use]
     pub fn from_segments<I, S>(segments: I) -> Self
     where
@@ -81,6 +104,14 @@ impl KeyPath {
     }
 
     /// `namespace.field`, where `namespace` may be dotted (`modules.wifi`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::KeyPath;
+    /// let key = KeyPath::field("modules.wifi", "enabled");
+    /// assert_eq!(key.segments(), ["modules", "wifi", "enabled"]);
+    /// ```
     #[must_use]
     pub fn field(namespace: &str, field: &str) -> Self {
         let mut segments: Vec<String> = namespace.split('.').map(str::to_owned).collect();
@@ -89,18 +120,46 @@ impl KeyPath {
     }
 
     /// The segments.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::KeyPath;
+    /// let key = KeyPath::parse("a.b")?;
+    /// assert_eq!(key.segments(), ["a", "b"]);
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     #[must_use]
     pub fn segments(&self) -> &[String] {
         &self.segments
     }
 
     /// Whether `prefix` is this path or one of its ancestors.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::KeyPath;
+    /// let key = KeyPath::parse("render.gpu.vsync")?;
+    /// assert!(key.starts_with(&KeyPath::parse("render.gpu")?));
+    /// assert!(!key.starts_with(&KeyPath::parse("audio")?));
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     #[must_use]
     pub fn starts_with(&self, prefix: &Self) -> bool {
         self.segments.starts_with(&prefix.segments)
     }
 
     /// This path with `segment` appended.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::KeyPath;
+    /// let parent = KeyPath::parse("render")?;
+    /// assert_eq!(parent.child("max_fps").to_string(), "render.max_fps");
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     #[must_use]
     pub fn child(&self, segment: &str) -> Self {
         let mut segments = self.segments.clone();
@@ -339,6 +398,16 @@ impl fmt::Debug for KeyMeta {
 
 impl KeyMeta {
     /// The doc comment as one trimmed paragraph.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ouro_config::Registry;
+    /// let registry = Registry::builder().build()?;
+    /// let keys = registry.keys("config").expect("built-in section");
+    /// assert!(!keys[0].doc_text().contains('\n'));
+    /// # Ok::<(), ouro_config::ConfigError>(())
+    /// ```
     #[must_use]
     pub fn doc_text(&self) -> String {
         self.doc
