@@ -1,8 +1,9 @@
 //! Deterministic merge of layer inputs with per-key provenance.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
-use toml_edit::{Item, Table, Value};
+use toml_edit::{Item, Table, TableLike, Value};
 
 use super::layers::LayerInput;
 use crate::key::{Contribution, KeyPath};
@@ -32,10 +33,15 @@ pub(crate) fn merge(inputs: &[LayerInput], excluded: &BTreeSet<(usize, KeyPath)>
             if excluded.contains(&(index, leaf.key.clone())) {
                 continue;
             }
+            let is_empty_table = leaf.item.as_table_like().is_some_and(TableLike::is_empty);
+            if is_empty_table
+                && item_at(&merged.table, &leaf.key)
+                    .is_some_and(|existing| existing.as_table_like().is_some())
+            {
+                continue;
+            }
             insert(&mut merged.table, &leaf.key, leaf.item.clone());
-            merged.provenance.retain(|k, _| {
-                k == &leaf.key || (!k.starts_with(&leaf.key) && !leaf.key.starts_with(k))
-            });
+            remove_overlapping_provenance(&mut merged.provenance, &leaf.key);
             merged
                 .provenance
                 .entry(leaf.key.clone())
@@ -47,6 +53,26 @@ pub(crate) fn merge(inputs: &[LayerInput], excluded: &BTreeSet<(usize, KeyPath)>
         }
     }
     merged
+}
+
+/// Remove provenance of proper ancestors and proper descendants of `key` in O(d log N + k log N)
+/// (B-F7: avoids scanning the whole map on every leaf).
+fn remove_overlapping_provenance(provenance: &mut BTreeMap<KeyPath, Vec<Prov>>, key: &KeyPath) {
+    let segs = key.segments();
+    for len in 1..segs.len() {
+        if let Some(prefix) = segs.get(..len) {
+            let ancestor = KeyPath::from_segments(prefix.iter().cloned());
+            provenance.remove(&ancestor);
+        }
+    }
+    let descendants: Vec<KeyPath> = provenance
+        .range((Bound::Excluded(key), Bound::Unbounded))
+        .take_while(|(k, _)| k.starts_with(key))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for desc in descendants {
+        provenance.remove(&desc);
+    }
 }
 
 /// Insert `item` at `key`, creating (or replacing non-table values with) parent tables.

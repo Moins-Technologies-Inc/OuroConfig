@@ -94,7 +94,7 @@ fn key_metadata_is_generated() {
     assert_eq!(fps.default, "0");
     assert_eq!(fps.range, Some("0 | 30..=480"));
     assert_eq!(fps.reload, Reload::Hot);
-    assert_eq!(fps.ui, Some(UiHint::Slider));
+    assert_eq!(fps.ui, Some(UiHint::Slider { step: None }));
     assert_eq!(keys[1].reload, Reload::Restart);
     assert_eq!(keys[1].ui, None);
 }

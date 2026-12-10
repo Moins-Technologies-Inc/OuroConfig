@@ -292,7 +292,11 @@ fn check_unknown(registry: &Registry, ctx: &mut Ctx<'_>, strict: bool) -> Result
         .collect();
     for (index, input) in ctx.inputs.iter().enumerate().skip(1) {
         for leaf in &input.leaves {
-            if is_known(registry, &leaf.key) {
+            let is_empty_table = leaf
+                .item
+                .as_table_like()
+                .is_some_and(toml_edit::TableLike::is_empty);
+            if is_known(registry, &leaf.key, is_empty_table) {
                 continue;
             }
             if strict {
@@ -317,9 +321,16 @@ fn check_unknown(registry: &Registry, ctx: &mut Ctx<'_>, strict: bool) -> Result
     Ok(())
 }
 
-/// Whether `key` is a registered field or lies below one.
-fn is_known(registry: &Registry, key: &KeyPath) -> bool {
+/// Whether `key` is a registered field, lies below one, or is an empty table for a registered
+/// namespace (or dotted prefix of one).
+fn is_known(registry: &Registry, key: &KeyPath, is_empty_table: bool) -> bool {
     registry.sections().iter().any(|section| {
+        if is_empty_table {
+            let ns = KeyPath::from_segments(section.namespace.split('.'));
+            if key == &ns || ns.starts_with(key) {
+                return true;
+            }
+        }
         relative_to(key, section.namespace)
             .and_then(|rel| rel.segments().first().cloned())
             .is_some_and(|field| (section.keys)().iter().any(|m| m.name == field))

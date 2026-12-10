@@ -344,7 +344,7 @@ fn one_line(text: &str) -> String {
 /// Whether `regenerated` only comments out (D5, acceptance 15, review N1): it parses, every
 /// key it holds is in `original` with the same value, and no `refused` key is still active.
 fn only_comments_out(original: &str, regenerated: &str, refused: &[Refused]) -> bool {
-    let leaves = |text: &str| -> Option<BTreeMap<KeyPath, String>> {
+    let leaves = |text: &str| -> Option<BTreeMap<KeyPath, (String, bool)>> {
         let doc = toml_edit::Document::parse(text.to_owned()).ok()?;
         let mut out = Vec::new();
         walk(
@@ -355,17 +355,30 @@ fn only_comments_out(original: &str, regenerated: &str, refused: &[Refused]) -> 
         );
         Some(
             out.into_iter()
-                .map(|leaf| (leaf.key, display_item(&leaf.item)))
+                .map(|leaf| {
+                    let is_empty_table = leaf.item.as_table_like().is_some_and(TableLike::is_empty);
+                    (leaf.key, (display_item(&leaf.item), is_empty_table))
+                })
                 .collect(),
         )
     };
     let (Some(before), Some(after)) = (leaves(original), leaves(regenerated)) else {
         return false;
     };
-    let kept = after
+    let kept = after.iter().all(|(key, (value, is_empty_table))| {
+        if let Some((before_val, _)) = before.get(key) {
+            before_val == value
+        } else if *is_empty_table {
+            // D2B-F5: commenting out all keys under `[sec]` leaves `[sec]` as an empty table;
+            // permit it iff `before` had at least one descendant under `key`.
+            before.keys().any(|bk| bk.starts_with(key) && bk != key)
+        } else {
+            false
+        }
+    });
+    let dropped = refused
         .iter()
-        .all(|(key, value)| before.get(key) == Some(value));
-    let dropped = refused.iter().all(|r| !after.contains_key(&r.key));
+        .all(|r| !after.keys().any(|k| k == &r.key || k.starts_with(&r.key)));
     kept && dropped
 }
 
@@ -420,5 +433,23 @@ mod tests {
         ));
         assert!(!only_comments_out(original, original, &refused_n));
         assert!(!only_comments_out(original, "[lt\n", &refused_n));
+    }
+
+    /// D2B-F5: commenting out the sole key in a table leaves an empty `[sec]` header, which is
+    /// permitted iff `before` had descendants under `sec`; an unrelated empty table is refused.
+    #[test]
+    fn empty_parent_table_is_permitted_only_when_original_had_descendants() {
+        let original = "[lt]\nn = 1\n";
+        let refused_n = [refused("lt.n")];
+        assert!(only_comments_out(
+            original,
+            "[lt]\n# ouro: invalid (bad): n = 1\n",
+            &refused_n
+        ));
+        assert!(!only_comments_out(
+            original,
+            "[lt]\n# ouro: invalid (bad): n = 1\n[injected]\n",
+            &refused_n
+        ));
     }
 }

@@ -122,7 +122,9 @@ pub(crate) fn walk(
 ) {
     for (name, item) in table.iter() {
         let key = prefix.child(name);
-        if let Some(sub) = item.as_table_like() {
+        if let Some(sub) = item.as_table_like()
+            && !sub.is_empty()
+        {
             walk(sub, &key, raw, out);
             continue;
         }
@@ -164,6 +166,9 @@ pub(crate) fn line_col(raw: &str, at: usize) -> (u32, u32) {
 
 /// A value as TOML text, without surrounding whitespace or comments.
 pub(crate) fn display_item(item: &Item) -> String {
+    if item.as_table_like().is_some_and(TableLike::is_empty) {
+        return String::from("{}");
+    }
     match item {
         Item::Value(value) => {
             let mut value = value.clone();
