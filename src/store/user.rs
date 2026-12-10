@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use super::dirs::{ConfigDirs, ENV_PREFIX, safe_hostname};
@@ -224,7 +225,7 @@ fn read_first<const N: usize>(
         .into_iter()
         .flatten()
         .find(|c| std::fs::metadata(&c.path).is_ok())?;
-    let bytes = read_capped(layer, &candidate.path, cap, warnings)?;
+    let (bytes, fingerprint) = read_capped(layer, &candidate.path, cap, warnings)?;
     let index = files.len();
     let mut file = LayerFile {
         layer,
@@ -234,6 +235,7 @@ fn read_first<const N: usize>(
         syntax: None,
         invalid: Vec::new(),
         newer_versions: Vec::new(),
+        fingerprint,
     };
     let parsed = parse_leaves(&file.bytes);
     let input = match parsed {
@@ -278,7 +280,7 @@ fn read_capped(
     path: &Path,
     cap: u64,
     warnings: &mut Vec<ConfigWarning>,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Option<crate::fs::Fingerprint>)> {
     let mut unreadable = |reason: String| {
         tracing::warn!(layer = %layer, path = %path.display(), reason = %reason, "config.layer_unreadable");
         warnings.push(ConfigWarning::UnreadableLayer {
@@ -312,9 +314,11 @@ fn read_capped(
         Ok(_) => {}
         Err(error) => return unreadable(error.to_string()),
     }
+    let stat = crate::fs::FsOps::fstat(&crate::fs::RealFs, file.as_fd()).ok();
     let mut bytes = Vec::new();
     if let Err(error) = file.take(cap.saturating_add(1)).read_to_end(&mut bytes) {
         return unreadable(error.to_string());
     }
-    Some(bytes)
+    let fp = stat.map(|st| crate::fs::fingerprint(&st, &bytes));
+    Some((bytes, fp))
 }
