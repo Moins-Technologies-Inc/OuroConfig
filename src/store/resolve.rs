@@ -3,6 +3,8 @@
 //! (User trust) or failing closed (System trust) with closed `DecodeErrorKind` (E228).
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "watch")]
+use std::sync::Arc;
 
 use super::Trust;
 use super::layers::{LayerFile, LayerInput, Refused};
@@ -20,6 +22,10 @@ pub(crate) struct Resolved {
     pub(crate) merged: Merged,
     pub(crate) sections: BTreeMap<&'static str, Erased>,
     pub(crate) rejected: BTreeMap<KeyPath, Vec<Rejected>>,
+    #[cfg(feature = "watch")]
+    pub(crate) ns_hashes: BTreeMap<&'static str, u64>,
+    #[cfg(feature = "watch")]
+    pub(crate) failed_namespaces: BTreeSet<&'static str>,
 }
 
 /// Why a value is refused.
@@ -195,6 +201,13 @@ impl Ctx<'_> {
     }
 }
 
+/// Previous namespace hashes and typed sections for selective reload (feature `watch`).
+#[cfg(feature = "watch")]
+pub(crate) type PrevCache<'a> = (
+    &'a BTreeMap<&'static str, u64>,
+    &'a BTreeMap<&'static str, Erased>,
+);
+
 /// Resolve `inputs` (index 0 = defaults) against `registry`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve(
@@ -210,6 +223,7 @@ pub(crate) fn resolve(
     metas: &BTreeMap<KeyPath, KeyMeta>,
     warnings: &mut Vec<ConfigWarning>,
     files: &mut [LayerFile],
+    #[cfg(feature = "watch")] prev_cache: Option<PrevCache<'_>>,
 ) -> Result<Resolved, ConfigError> {
     let mut ctx = Ctx {
         inputs,
@@ -224,17 +238,36 @@ pub(crate) fn resolve(
         metas,
     };
     check_unknown(registry, &mut ctx, strict, newer_namespaces)?;
+    #[cfg(feature = "watch")]
+    let mut failed_namespaces: BTreeSet<&'static str> = BTreeSet::new();
     loop {
         let merged = merge(inputs, &ctx.excluded);
         let mut sections = BTreeMap::new();
+        #[cfg(feature = "watch")]
+        let mut ns_hashes = BTreeMap::new();
         let mut refused_any = false;
         for info in registry.sections() {
             let table = namespace_table(&merged.table, info.namespace);
+            #[cfg(feature = "watch")]
+            let hash = super::reload::namespace_hash(&table);
+            #[cfg(feature = "watch")]
+            if let Some((old_hashes, old_sections)) = prev_cache
+                && old_hashes.get(info.namespace) == Some(&hash)
+                && let Some(prev_arc) = old_sections.get(info.namespace)
+            {
+                sections.insert(info.namespace, Arc::clone(prev_arc));
+                ns_hashes.insert(info.namespace, hash);
+                continue;
+            }
             match (info.load)(&table) {
                 Ok(value) => {
                     sections.insert(info.namespace, value);
+                    #[cfg(feature = "watch")]
+                    ns_hashes.insert(info.namespace, hash);
                 }
                 Err(LoadError::Invalid(errors)) => {
+                    #[cfg(feature = "watch")]
+                    failed_namespaces.insert(info.namespace);
                     for error in errors {
                         let blamed = invalid_culprits(&merged, &error.key);
                         if blamed.is_empty() {
@@ -253,6 +286,8 @@ pub(crate) fn resolve(
                     break;
                 }
                 Err(LoadError::Deserialize(dk)) => {
+                    #[cfg(feature = "watch")]
+                    failed_namespaces.insert(info.namespace);
                     // Step 4: try per-layer `Section::FileView` relocation first, then fallback.
                     let blamed = relocate_via_file_view(info, &ctx, &merged)
                         .unwrap_or_else(|| culprits(info, &merged, dk));
@@ -272,6 +307,10 @@ pub(crate) fn resolve(
                 merged,
                 sections,
                 rejected: ctx.rejected,
+                #[cfg(feature = "watch")]
+                ns_hashes,
+                #[cfg(feature = "watch")]
+                failed_namespaces,
             });
         }
     }

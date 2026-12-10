@@ -206,6 +206,7 @@ fn relocate_of<S: Section>(doc: &Document<String>) -> Result<(), Located> {
 /// assert_eq!(registry.namespaces().collect::<Vec<_>>(), ["layers", "config"]);
 /// # Ok::<(), ouro_config::ConfigError>(())
 /// ```
+#[derive(Clone)]
 pub struct Registry {
     sections: Vec<SectionInfo>,
 }

@@ -83,6 +83,8 @@ pub mod toml;
 mod trust;
 #[cfg(feature = "store")]
 mod types;
+#[cfg(feature = "watch")]
+mod watch;
 
 #[cfg(feature = "store")]
 pub use builtin::{ConfigSection, LayersConfig};
@@ -108,6 +110,10 @@ pub use toml::{Located, TomlFileError};
 pub use trust::SystemRoot;
 #[cfg(feature = "store")]
 pub use types::{DynamicTable, EnumMap, KeyEnum};
+#[cfg(all(feature = "watch", feature = "fixture-root"))]
+pub use watch::WatchFault;
+#[cfg(feature = "watch")]
+pub use watch::{ChangeSet, WatchTag};
 
 /// Re-exports for macro expansions. Not part of the semver contract.
 #[cfg(feature = "store")]
