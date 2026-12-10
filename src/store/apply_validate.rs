@@ -14,7 +14,7 @@ use crate::key::{Contribution, KeyPath, Layer, Source};
 use crate::secret::redact_key_path;
 use crate::section::{LoadError, SectionInfo};
 
-pub(super) fn check_newer_version_in_bytes(store: &Store, bytes: &[u8]) -> Result<(), ConfigError> {
+pub(crate) fn check_newer_version_in_bytes(store: &Store, bytes: &[u8]) -> Result<(), ConfigError> {
     let Ok((leaves, _)) = parse_leaves(bytes) else {
         return Ok(());
     };
@@ -246,4 +246,61 @@ pub(super) fn restore_crlf(text: &str) -> String {
         prev_cr = ch == '\r';
     }
     out
+}
+
+/// Validate a full edited file before atomic replacement (`ouro_config::cli` `edit`).
+pub(crate) fn validate_edited_file(
+    store: &Store,
+    target_layer: Layer,
+    target_path: &Path,
+    new_bytes: &[u8],
+    strict: bool,
+) -> Result<(), ConfigError> {
+    let (leaves, doc) = parse_leaves(new_bytes).map_err(|e| ConfigError::Parse {
+        location: file_location(target_layer, target_path, e.line, e.col),
+        kind: e.kind,
+        backtrace: DevBacktrace::capture(),
+    })?;
+
+    if strict {
+        for leaf in &leaves {
+            let is_version = leaf.key.segments().last().is_some_and(|s| s == "version")
+                && store
+                    .registry
+                    .sections()
+                    .iter()
+                    .any(|s| leaf.key == KeyPath::field(s.namespace, "version"));
+            if !is_version
+                && !store
+                    .known_keys
+                    .iter()
+                    .any(|k| &leaf.key == k || leaf.key.starts_with(k))
+            {
+                let safe_key = redact_key_path(
+                    &leaf.key,
+                    &store.sensitive_ns,
+                    &store.sensitive_keys,
+                    &store.known_keys,
+                );
+                return Err(ConfigError::StrictUnknownKey {
+                    key: safe_key,
+                    location: file_location(target_layer, target_path, leaf.line, leaf.col),
+                });
+            }
+        }
+    }
+
+    let defaults_layer = defaults_input(&store.registry)?;
+    let target_input = LayerInput {
+        layer: target_layer,
+        source: Source::File(target_path.to_path_buf()),
+        leaves,
+        file: None,
+        doc: Some(doc),
+    };
+    let isolated = merge(&[defaults_layer, target_input], &BTreeSet::new());
+    for info in store.registry.sections() {
+        validate_section(store, info, &isolated.table, target_layer, target_path)?;
+    }
+    Ok(())
 }

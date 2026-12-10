@@ -46,6 +46,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"], op
 # builds free of `store` (review N2); the store's test targets declare it below.
 ouro-config = { path = ".", default-features = false, features = ["fixture-root"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+criterion = { version = "0.8.2", default-features = false }
 tempfile = "3.27.0"
 
 # Test targets of the layered store; the `fs` targets need only `fs` (implied by the
@@ -141,3 +142,16 @@ required-features = ["schema"]
 [[test]]
 name = "slice5_form_model"
 required-features = ["schema"]
+
+[[test]]
+name = "slice6_cli"
+required-features = ["store"]
+
+[[test]]
+name = "slice6_cli_extra"
+required-features = ["store"]
+
+[[bench]]
+name = "config_bench"
+harness = false
+required-features = ["watch"]

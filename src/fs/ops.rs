@@ -214,3 +214,82 @@ pub(crate) fn open_nonblocking(path: &std::path::Path) -> io::Result<std::fs::Fi
         .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits().cast_signed())
         .open(path)
 }
+
+/// Read a regular file at `(dir, name)` without following symlinks and without blocking on a
+/// FIFO/device, returning `Ok(Some((stat, bytes)))` or `Ok(None)` when `name` does not exist.
+///
+/// Validates with `fstatat(AT_SYMLINK_NOFOLLOW)`, opens with `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY |
+/// O_CLOEXEC`, re-checks `fstat` on the opened descriptor, and reads up to `cap` bytes.
+#[cfg(feature = "store")]
+pub(crate) fn read_regular_nofollow_at(
+    dir: BorrowedFd<'_>,
+    name: &CStr,
+    path: &std::path::Path,
+    cap: u64,
+) -> Result<Option<(Stat, Vec<u8>)>, super::FsError> {
+    use std::os::fd::AsFd;
+
+    use rustix::fs::FileType;
+
+    let Some(pre_stat) = RealFs
+        .fstatat_nofollow(dir, name)
+        .map_err(|e| super::error::map_io(path.to_path_buf(), super::FsOp::Stat, e))?
+    else {
+        return Ok(None);
+    };
+    match FileType::from_raw_mode(pre_stat.st_mode) {
+        FileType::RegularFile => {}
+        FileType::Symlink => {
+            return Err(super::FsError::Unsafe {
+                path: path.to_path_buf(),
+                op: super::FsOp::Stat,
+                rule: super::FsUnsafeRule::SymlinkOrMagicLink,
+            });
+        }
+        _ => {
+            return Err(super::FsError::Unsafe {
+                path: path.to_path_buf(),
+                op: super::FsOp::Stat,
+                rule: super::FsUnsafeRule::NotRegularFile,
+            });
+        }
+    }
+
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let fd = match RealFs.openat2(dir, name, flags, Mode::empty(), ResolveFlags::empty()) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(Errno::LOOP.raw_os_error()) => {
+            return Err(super::FsError::Unsafe {
+                path: path.to_path_buf(),
+                op: super::FsOp::Read,
+                rule: super::FsUnsafeRule::SymlinkOrMagicLink,
+            });
+        }
+        Err(err) => {
+            return Err(super::error::map_io(
+                path.to_path_buf(),
+                super::FsOp::Read,
+                err,
+            ));
+        }
+    };
+
+    let stat = RealFs
+        .fstat(fd.as_fd())
+        .map_err(|e| super::error::map_io(path.to_path_buf(), super::FsOp::Stat, e))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(super::FsError::Unsafe {
+            path: path.to_path_buf(),
+            op: super::FsOp::Stat,
+            rule: super::FsUnsafeRule::NotRegularFile,
+        });
+    }
+
+    let mut bytes = Vec::new();
+    RealFs
+        .read_to_end(fd.as_fd(), &mut bytes, cap)
+        .map_err(|e| super::error::map_io(path.to_path_buf(), super::FsOp::Read, e))?;
+    Ok(Some((stat, bytes)))
+}

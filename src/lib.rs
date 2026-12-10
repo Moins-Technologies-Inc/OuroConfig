@@ -61,6 +61,8 @@ pub mod fs;
 #[cfg(feature = "store")]
 mod builtin;
 #[cfg(feature = "store")]
+pub mod cli;
+#[cfg(feature = "store")]
 mod error;
 #[cfg(feature = "store")]
 mod key;
