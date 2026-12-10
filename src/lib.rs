@@ -70,6 +70,8 @@ mod macros;
 mod macros_type;
 #[cfg(feature = "store")]
 mod migration;
+#[cfg(feature = "schema")]
+mod schema;
 #[cfg(feature = "store")]
 mod secret;
 #[cfg(feature = "store")]
@@ -83,6 +85,8 @@ pub mod toml;
 mod trust;
 #[cfg(feature = "store")]
 mod types;
+#[cfg(feature = "store")]
+mod warning;
 #[cfg(feature = "watch")]
 mod watch;
 
@@ -98,12 +102,17 @@ pub use key::{
 };
 #[cfg(feature = "store")]
 pub use migration::{Migration, MigrationError, MigrationOp, apply_migrations};
+#[cfg(feature = "schema")]
+pub use schema::{FormConstraints, FormField, FormModel, form_model, schema_json};
 #[cfg(feature = "store")]
 pub use secret::{NonSecret, SecretRef};
 #[cfg(feature = "store")]
 pub use section::{AppName, Registry, RegistryBuilder, Section};
 #[cfg(feature = "store")]
-pub use store::{ConfigDirs, OpenOptions, RepairOutcome, RepairPlan, Store, Trust, WritableLayer};
+pub use store::{
+    ConfigDirs, ConflictPolicy, Edit, EditOp, OpenOptions, RepairOutcome, RepairPlan, Store, Trust,
+    WritableLayer, WriteMode, WriteOutcome,
+};
 #[cfg(feature = "store")]
 pub use toml::{Located, TomlFileError};
 #[cfg(feature = "store")]
@@ -119,8 +128,13 @@ pub use watch::{ChangeSet, WatchTag};
 #[cfg(feature = "store")]
 #[doc(hidden)]
 pub mod __private {
+    #[cfg(feature = "schema")]
+    pub use schemars;
     pub use serde;
     pub use toml_edit;
+
+    #[cfg(feature = "schema")]
+    pub use crate::schema::{SectionSchemaTransform, SectionTypeSchemaTransform};
 
     pub use crate::section::{__section_info as section_info, NamespaceFileView, SectionInfo};
 

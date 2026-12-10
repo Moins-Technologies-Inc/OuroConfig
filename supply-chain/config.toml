@@ -28,6 +28,10 @@ criteria = "safe-to-deploy"
 version = "0.11.3"
 criteria = "safe-to-deploy"
 
+[[exemptions.dyn-clone]]
+version = "1.0.20"
+criteria = "safe-to-deploy"
+
 [[exemptions.equivalent]]
 version = "1.0.3"
 criteria = "safe-to-deploy"
@@ -54,6 +58,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.indexmap]]
 version = "2.14.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.itoa]]
+version = "1.0.19"
 criteria = "safe-to-deploy"
 
 [[exemptions.libc]]
@@ -88,8 +96,24 @@ criteria = "safe-to-deploy"
 version = "6.0.0"
 criteria = "safe-to-run"
 
+[[exemptions.ref-cast]]
+version = "1.0.27"
+criteria = "safe-to-deploy"
+
+[[exemptions.ref-cast-impl]]
+version = "1.0.27"
+criteria = "safe-to-deploy"
+
 [[exemptions.rustix]]
 version = "1.1.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.schemars]]
+version = "1.2.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.schemars_derive]]
+version = "1.2.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde]]
@@ -102,6 +126,14 @@ criteria = "safe-to-deploy"
 
 [[exemptions.serde_derive]]
 version = "1.0.229"
+criteria = "safe-to-deploy"
+
+[[exemptions.serde_derive_internals]]
+version = "0.30.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.serde_json]]
+version = "1.0.154"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_spanned]]
@@ -170,4 +202,8 @@ criteria = "safe-to-deploy"
 
 [[exemptions.winnow]]
 version = "1.0.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.zmij]]
+version = "1.0.23"
 criteria = "safe-to-deploy"

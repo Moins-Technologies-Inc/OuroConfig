@@ -18,7 +18,7 @@ use toml_edit::{Array, ArrayOfTables, InlineTable, Item, Table, TableLike, Value
 use crate::error::{ConfigError, DecodeErrorKind};
 use crate::key::{KeyPath, Layer, Reload, Source, UiHint};
 use crate::section::AppName;
-use crate::store::{Trust, WritableLayer};
+use crate::store::{ConflictPolicy, Trust, WritableLayer, WriteMode};
 use crate::types::{EnumMap, KeyEnum};
 
 /// Redacted placeholder emitted for sensitive values and redacted diagnostics.
@@ -339,6 +339,8 @@ impl_non_secret!(
     Trust,
     UiHint,
     WritableLayer,
+    ConflictPolicy,
+    WriteMode,
     DecodeErrorKind,
 );
 
@@ -554,5 +556,38 @@ fn mask_value(value: &Value) -> Value {
             cloned.decor_mut().clear();
             cloned
         }
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for SecretRef {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("SecretRef")
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ouro_config::SecretRef")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut x_ouro = serde_json::Map::new();
+        x_ouro.insert("secret_ref".to_owned(), serde_json::Value::Bool(true));
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "type".to_owned(),
+            serde_json::Value::String("string".to_owned()),
+        );
+        obj.insert(
+            "pattern".to_owned(),
+            serde_json::Value::String(r"^(secret-service|bitwarden)://\S+$".to_owned()),
+        );
+        obj.insert(
+            "description".to_owned(),
+            serde_json::Value::String(
+                "Reference to an external secret (secret-service://... or bitwarden://...); never stores a literal secret.".to_owned(),
+            ),
+        );
+        obj.insert("x-ouro".to_owned(), serde_json::Value::Object(x_ouro));
+        schemars::Schema::from(obj)
     }
 }

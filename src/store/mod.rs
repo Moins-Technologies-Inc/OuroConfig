@@ -2,6 +2,10 @@
 //! typed [`Store::get`], [`Store::explain`] provenance, [`Store::list`] and confirmed
 //! [`Store::repair`].
 
+mod apply;
+mod apply_edit;
+mod apply_validate;
+mod backup;
 pub(crate) mod dirs;
 pub(crate) mod layers;
 mod merge;
@@ -27,6 +31,8 @@ use crate::secret::{
     REDACTED, is_key_sensitive, redact_diagnostic, redact_item_for_display, redact_key_path,
     redact_source,
 };
+#[cfg(feature = "schema")]
+use crate::section::SectionInfo;
 use crate::section::{AppName, Erased, Registry, Section};
 use crate::trust::SystemRoot;
 #[cfg(feature = "watch")]
@@ -34,6 +40,7 @@ use layers::LayerInput;
 use layers::{LayerFile, defaults_input, display_item};
 use merge::{Prov, item_at};
 
+pub use apply::{ConflictPolicy, Edit, EditOp, WriteMode, WriteOutcome};
 pub use dirs::ConfigDirs;
 
 /// Open mode (R9).
@@ -209,13 +216,15 @@ pub struct Store {
     provenance: BTreeMap<KeyPath, Vec<Prov>>,
     rejected: BTreeMap<KeyPath, Vec<Rejected>>,
     sections: BTreeMap<&'static str, Erased>,
+    #[cfg(feature = "schema")]
+    section_infos: BTreeMap<&'static str, SectionInfo>,
     metas: BTreeMap<KeyPath, KeyMeta>,
     sensitive_ns: BTreeSet<&'static str>,
     sensitive_keys: BTreeSet<KeyPath>,
     known_keys: BTreeSet<KeyPath>,
     display_keys: BTreeMap<KeyPath, KeyPath>,
     files: Vec<LayerFile>,
-    #[cfg(feature = "watch")]
+    dirs: Option<ConfigDirs>,
     registry: Registry,
     #[cfg(feature = "watch")]
     user_dirs: Option<ConfigDirs>,
@@ -252,10 +261,14 @@ impl Store {
     ) -> Result<(Self, Vec<ConfigWarning>), ConfigError> {
         let mut warnings = Vec::new();
         let mut metas = BTreeMap::new();
+        #[cfg(feature = "schema")]
+        let mut section_infos = BTreeMap::new();
         let mut sensitive_ns = BTreeSet::new();
         let mut sensitive_keys = BTreeSet::new();
         let mut known_keys = BTreeSet::new();
         for s in registry.sections() {
+            #[cfg(feature = "schema")]
+            section_infos.insert(s.namespace, *s);
             for m in (s.keys)() {
                 let kp = KeyPath::field(s.namespace, m.name);
                 if m.sensitive {
@@ -272,6 +285,10 @@ impl Store {
         let mut inputs = vec![defaults_layer];
         #[cfg(feature = "watch")]
         let mut bootstrap_watch = false;
+        let dirs_clone = match &opts.mode {
+            Mode::User(dirs) => Some(dirs.clone()),
+            Mode::System(_) => None,
+        };
         let (mut files, strict) = match &opts.mode {
             Mode::User(dirs) => {
                 let found = user::collect(
@@ -389,14 +406,16 @@ impl Store {
             provenance: resolved.merged.provenance,
             rejected: resolved.rejected,
             sections: resolved.sections,
+            #[cfg(feature = "schema")]
+            section_infos,
             metas,
             sensitive_ns,
             sensitive_keys,
             known_keys,
             display_keys,
             files,
-            #[cfg(feature = "watch")]
-            registry: registry.clone(),
+            dirs: dirs_clone,
+            registry: registry.clone_internal(),
             #[cfg(feature = "watch")]
             user_dirs,
             #[cfg(feature = "watch")]
@@ -598,5 +617,59 @@ impl Store {
         confirm: impl FnOnce(&RepairPlan) -> bool,
     ) -> Result<RepairOutcome, ConfigError> {
         repair::repair(fs, self.trust, &self.files, layer, confirm)
+    }
+
+    /// Apply format-preserving edits atomically with the real filesystem; see
+    /// [`Store::apply_with`].
+    pub fn apply(
+        &mut self,
+        layer: WritableLayer,
+        edits: &[Edit<'_>],
+        mode: WriteMode,
+        conflict: ConflictPolicy,
+    ) -> Result<WriteOutcome, ConfigError> {
+        self.apply_with(&RealFs, layer, edits, mode, conflict)
+    }
+
+    /// Apply format-preserving edits to `layer` atomically through [`crate::fs`] with
+    /// fingerprint CAS concurrency and automatic backups (CORE-003 Slice 3).
+    ///
+    /// Refuses writes in [`Trust::System`] ([`ConfigError::ReadOnlyTrust`]), when the target
+    /// writable directory is unavailable ([`ConfigError::NoWritableDir`]), on symlinked targets,
+    /// and on files containing newer-than-binary namespaces ([`ConfigError::NewerVersion`]).
+    pub fn apply_with<F: FsOps>(
+        &mut self,
+        fs: &F,
+        layer: WritableLayer,
+        edits: &[Edit<'_>],
+        mode: WriteMode,
+        conflict: ConflictPolicy,
+    ) -> Result<WriteOutcome, ConfigError> {
+        apply::apply(self, fs, layer, edits, mode, conflict)
+    }
+
+    /// Look up the [`SectionInfo`] of a registered namespace (feature `schema`).
+    #[cfg(feature = "schema")]
+    pub(crate) fn section_info(&self, namespace: &str) -> Option<&SectionInfo> {
+        self.section_infos.get(namespace)
+    }
+
+    /// Whether `key`'s effective value differs semantically from its compiled default.
+    #[cfg(feature = "schema")]
+    pub(crate) fn is_key_changed(&self, key: &KeyPath) -> bool {
+        let effective = item_at(&self.merged, key);
+        let default = item_at(&self.defaults, key);
+        !crate::types::items_semantically_equal(effective, default)
+    }
+
+    /// Display string of `key`'s compiled default, unconditionally redacted for sensitive keys.
+    #[cfg(feature = "schema")]
+    pub(crate) fn default_display_value(&self, key: &KeyPath, meta: &KeyMeta) -> String {
+        if meta.sensitive || is_key_sensitive(key, &self.sensitive_keys) {
+            return REDACTED.to_owned();
+        }
+        item_at(&self.defaults, key)
+            .map(redact_item_for_display)
+            .unwrap_or_else(|| meta.default.to_owned())
     }
 }

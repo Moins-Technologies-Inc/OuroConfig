@@ -73,6 +73,8 @@ pub(crate) struct LayerFile {
     pub(crate) invalid: Vec<Refused>,
     /// Newer-than-binary namespaces found in this file `(namespace, found, supported)`.
     pub(crate) newer_versions: Vec<(&'static str, u32, u32)>,
+    /// Fingerprint captured from the file descriptor when read, for CAS writes.
+    pub(crate) fingerprint: Option<crate::fs::Fingerprint>,
 }
 
 /// A refused value of a layer file, for repair.

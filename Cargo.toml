@@ -11,7 +11,7 @@ publish = false
 name = "ouro_config"
 path = "src/lib.rs"
 
-# Features (CORE-003 section 1, acceptance 11). `watch` and `schema` arrive in a later slice.
+# Features (CORE-003 section 1, acceptance 11). `watch` arrives in a later slice.
 [features]
 default = ["fs", "store"]
 # The shared atomic writer: rustix + tracing + sha2 only (root-helper footprint, acceptance 11).
@@ -20,6 +20,9 @@ fs = ["dep:rustix", "dep:sha2", "dep:tracing"]
 store = ["fs", "dep:serde", "dep:toml_edit", "dep:thiserror"]
 # Inotify hot reload for User-trust stores (CORE-003 Slice 4); excluded from default.
 watch = ["store", "rustix/event"]
+# JSON Schema draft-07 generation (`schema_json`) and toolkit-neutral `FormModel` (`form_model`).
+# Excluded from `default` so root-helper and PAM builds never pull `schemars` or `serde_json`.
+schema = ["store", "dep:schemars", "dep:serde_json"]
 # `fs::Root::fixture` and `SystemRoot::fixture` for hermetic tests. Enabled only through the
 # dev-dependency below; a release build that enables it fails to compile (`compile_error!` in
 # `src/lib.rs`, review B-m9), so no shipped binary can contain it.
@@ -29,7 +32,9 @@ error-trace = []
 
 [dependencies]
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "rand", "system"], optional = true }
+schemars = { version = "1.2.3", default-features = false, features = ["std", "derive"], optional = true }
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"], optional = true }
+serde_json = { version = "1.0.154", default-features = false, features = ["std"], optional = true }
 sha2 = { version = "0.11.1", default-features = false, optional = true }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"], optional = true }
 toml_edit = { version = "0.25.19", default-features = false, features = ["parse", "display", "serde"], optional = true }
@@ -40,6 +45,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"], op
 # fixture roots. `default-features = false` keeps `--no-default-features` and `-F fs` test
 # builds free of `store` (review N2); the store's test targets declare it below.
 ouro-config = { path = ".", default-features = false, features = ["fixture-root"] }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 
 # Test targets of the layered store; the `fs` targets need only `fs` (implied by the
@@ -111,3 +117,27 @@ required-features = ["watch"]
 [[test]]
 name = "watch_lifecycle"
 required-features = ["watch"]
+
+[[test]]
+name = "slice3_golden"
+required-features = ["store"]
+
+[[test]]
+name = "slice3_apply"
+required-features = ["store"]
+
+[[test]]
+name = "slice3_concurrency"
+required-features = ["store"]
+
+[[test]]
+name = "slice3_proptest"
+required-features = ["store"]
+
+[[test]]
+name = "slice5_schema"
+required-features = ["schema"]
+
+[[test]]
+name = "slice5_form_model"
+required-features = ["schema"]

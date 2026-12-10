@@ -677,3 +677,72 @@ fn float_eq(a: f64, b: f64) -> bool {
         a == b && a.is_sign_negative() == b.is_sign_negative()
     }
 }
+
+#[cfg(feature = "schema")]
+impl<K: KeyEnum, T: schemars::JsonSchema> schemars::JsonSchema for EnumMap<K, T> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        let full = std::any::type_name::<K>();
+        let short = full.rsplit("::").next().unwrap_or(full);
+        std::borrow::Cow::Owned(format!("EnumMap_{short}_{}", T::schema_name()))
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Owned(format!(
+            "ouro_config::EnumMap<{}, {}>",
+            std::any::type_name::<K>(),
+            T::schema_id()
+        ))
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut properties = serde_json::Map::new();
+        for &variant in K::ALL {
+            let sub = generator.subschema_for::<T>();
+            properties.insert(variant.name().to_owned(), sub.into());
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "type".to_owned(),
+            serde_json::Value::String("object".to_owned()),
+        );
+        obj.insert(
+            "properties".to_owned(),
+            serde_json::Value::Object(properties),
+        );
+        obj.insert(
+            "additionalProperties".to_owned(),
+            serde_json::Value::Bool(false),
+        );
+        schemars::Schema::from(obj)
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for DynamicTable {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DynamicTable")
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ouro_config::DynamicTable")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "type".to_owned(),
+            serde_json::Value::String("object".to_owned()),
+        );
+        obj.insert(
+            "additionalProperties".to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        obj.insert(
+            "description".to_owned(),
+            serde_json::Value::String(
+                "Opaque TOML table validated at runtime by its owning module.".to_owned(),
+            ),
+        );
+        schemars::Schema::from(obj)
+    }
+}
