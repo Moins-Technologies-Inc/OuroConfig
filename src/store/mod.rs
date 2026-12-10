@@ -23,6 +23,8 @@ use crate::secret::{
     REDACTED, is_key_sensitive, redact_diagnostic, redact_item_for_display, redact_key_path,
     redact_source,
 };
+#[cfg(feature = "schema")]
+use crate::section::SectionInfo;
 use crate::section::{AppName, Erased, Registry, Section};
 use crate::trust::SystemRoot;
 use layers::{LayerFile, defaults_input, display_item};
@@ -188,6 +190,8 @@ pub struct Store {
     provenance: BTreeMap<KeyPath, Vec<Prov>>,
     rejected: BTreeMap<KeyPath, Vec<Rejected>>,
     sections: BTreeMap<&'static str, Erased>,
+    #[cfg(feature = "schema")]
+    section_infos: BTreeMap<&'static str, SectionInfo>,
     metas: BTreeMap<KeyPath, KeyMeta>,
     sensitive_ns: BTreeSet<&'static str>,
     sensitive_keys: BTreeSet<KeyPath>,
@@ -219,10 +223,14 @@ impl Store {
     ) -> Result<(Self, Vec<ConfigWarning>), ConfigError> {
         let mut warnings = Vec::new();
         let mut metas = BTreeMap::new();
+        #[cfg(feature = "schema")]
+        let mut section_infos = BTreeMap::new();
         let mut sensitive_ns = BTreeSet::new();
         let mut sensitive_keys = BTreeSet::new();
         let mut known_keys = BTreeSet::new();
         for s in registry.sections() {
+            #[cfg(feature = "schema")]
+            section_infos.insert(s.namespace, *s);
             for m in (s.keys)() {
                 let kp = KeyPath::field(s.namespace, m.name);
                 if m.sensitive {
@@ -306,6 +314,8 @@ impl Store {
             provenance: resolved.merged.provenance,
             rejected: resolved.rejected,
             sections: resolved.sections,
+            #[cfg(feature = "schema")]
+            section_infos,
             metas,
             sensitive_ns,
             sensitive_keys,
@@ -503,5 +513,30 @@ impl Store {
         confirm: impl FnOnce(&RepairPlan) -> bool,
     ) -> Result<RepairOutcome, ConfigError> {
         repair::repair(fs, self.trust, &self.files, layer, confirm)
+    }
+
+    /// Look up the [`SectionInfo`] of a registered namespace (feature `schema`).
+    #[cfg(feature = "schema")]
+    pub(crate) fn section_info(&self, namespace: &str) -> Option<&SectionInfo> {
+        self.section_infos.get(namespace)
+    }
+
+    /// Whether `key`'s effective value differs semantically from its compiled default.
+    #[cfg(feature = "schema")]
+    pub(crate) fn is_key_changed(&self, key: &KeyPath) -> bool {
+        let effective = item_at(&self.merged, key);
+        let default = item_at(&self.defaults, key);
+        !crate::types::items_semantically_equal(effective, default)
+    }
+
+    /// Display string of `key`'s compiled default, unconditionally redacted for sensitive keys.
+    #[cfg(feature = "schema")]
+    pub(crate) fn default_display_value(&self, key: &KeyPath, meta: &KeyMeta) -> String {
+        if meta.sensitive || is_key_sensitive(key, &self.sensitive_keys) {
+            return REDACTED.to_owned();
+        }
+        item_at(&self.defaults, key)
+            .map(redact_item_for_display)
+            .unwrap_or_else(|| meta.default.to_owned())
     }
 }

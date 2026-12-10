@@ -61,16 +61,38 @@ macro_rules! __section_type_parse {
         ],
         rest: []
     ) => {
-        $(#[doc = $sdoc])*
-        #[derive(
-            ::core::clone::Clone,
-            ::core::cmp::PartialEq,
-            $crate::__private::serde::Serialize,
-            $crate::__private::serde::Deserialize,
-        )]
-        #[serde(crate = "ouro_config::__private::serde", default)]
-        $vis struct $name {
-            $( $(#[doc = $fdoc])* $field: $fty, )*
+        $crate::__if_schema_else! {
+            [
+                $(#[doc = $sdoc])*
+                #[derive(
+                    ::core::clone::Clone,
+                    ::core::cmp::PartialEq,
+                    $crate::__private::serde::Serialize,
+                    $crate::__private::serde::Deserialize,
+                    $crate::__private::schemars::JsonSchema,
+                )]
+                #[serde(crate = "ouro_config::__private::serde", default)]
+                #[schemars(
+                    crate = "ouro_config::__private::schemars",
+                    transform = $name::__ouro_schema_transform
+                )]
+                $vis struct $name {
+                    $( $(#[doc = $fdoc])* $field: $fty, )*
+                }
+            ]
+            [
+                $(#[doc = $sdoc])*
+                #[derive(
+                    ::core::clone::Clone,
+                    ::core::cmp::PartialEq,
+                    $crate::__private::serde::Serialize,
+                    $crate::__private::serde::Deserialize,
+                )]
+                #[serde(crate = "ouro_config::__private::serde", default)]
+                $vis struct $name {
+                    $( $(#[doc = $fdoc])* $field: $fty, )*
+                }
+            ]
         }
 
         impl ::core::fmt::Debug for $name {
@@ -113,6 +135,27 @@ macro_rules! __section_type_parse {
                         self.$field, prefix, ::core::stringify!($field), errors, $sens ; $($mods)*
                     );
                 )*
+            }
+
+            $crate::__if_schema! {
+                #[doc(hidden)]
+                pub fn __ouro_schema_transform(
+                    schema: &mut $crate::__private::schemars::Schema,
+                ) {
+                    const FIELDS: &[(&str, bool, ::core::option::Option<&str>)] = &[
+                        $(
+                            (
+                                ::core::stringify!($field),
+                                $sens,
+                                $crate::__section_type_range_str!($($mods)*),
+                            ),
+                        )*
+                    ];
+                    $crate::__private::schemars::transform::Transform::transform(
+                        &mut $crate::__private::SectionTypeSchemaTransform::new(FIELDS),
+                        schema,
+                    );
+                }
             }
         }
     };
@@ -392,5 +435,23 @@ macro_rules! __section_type_getter {
         pub fn $field(&self) -> &$fty {
             &self.$field
         }
+    };
+}
+
+/// Extract an `Option<&'static str>` range literal from parsed [`section_type!`] field modifiers.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __section_type_range_str {
+    () => {
+        ::core::option::Option::None
+    };
+    (range = $range:pat ,) => {
+        ::core::option::Option::Some(::core::stringify!($range))
+    };
+    (check = $check:path ,) => {
+        ::core::option::Option::None
+    };
+    (range = $range:pat , check = $check:path ,) => {
+        ::core::option::Option::Some(::core::stringify!($range))
     };
 }

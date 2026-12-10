@@ -129,16 +129,42 @@ macro_rules! section {
             }
         )?
     ) => {
-        $(#[doc = $sdoc])*
-        #[derive(
-            ::core::clone::Clone,
-            ::core::cmp::PartialEq,
-            $crate::__private::serde::Serialize,
-            $crate::__private::serde::Deserialize,
-        )]
-        #[serde(crate = "ouro_config::__private::serde", default)]
-        $vis struct $name {
-            $( $(#[doc = $fdoc])* $field: $fty, )*
+        $crate::__if_schema_else! {
+            [
+                $(#[doc = $sdoc])*
+                #[derive(
+                    ::core::clone::Clone,
+                    ::core::cmp::PartialEq,
+                    $crate::__private::serde::Serialize,
+                    $crate::__private::serde::Deserialize,
+                    $crate::__private::schemars::JsonSchema,
+                )]
+                #[serde(crate = "ouro_config::__private::serde", default)]
+                #[schemars(
+                    crate = "ouro_config::__private::schemars",
+                    transform = $crate::__private::SectionSchemaTransform::new(
+                        $ns,
+                        $ver,
+                        <$name as $crate::Section>::keys,
+                    )
+                )]
+                $vis struct $name {
+                    $( $(#[doc = $fdoc])* $field: $fty, )*
+                }
+            ]
+            [
+                $(#[doc = $sdoc])*
+                #[derive(
+                    ::core::clone::Clone,
+                    ::core::cmp::PartialEq,
+                    $crate::__private::serde::Serialize,
+                    $crate::__private::serde::Deserialize,
+                )]
+                #[serde(crate = "ouro_config::__private::serde", default)]
+                $vis struct $name {
+                    $( $(#[doc = $fdoc])* $field: $fty, )*
+                }
+            ]
         }
 
         impl ::core::fmt::Debug for $name {
@@ -261,6 +287,14 @@ macro_rules! section {
                     )?
                 ];
                 MIGRATIONS
+            }
+
+            $crate::__if_schema! {
+                fn schema(
+                    generator: &mut $crate::__private::schemars::SchemaGenerator,
+                ) -> $crate::__private::schemars::Schema {
+                    <$name as $crate::__private::schemars::JsonSchema>::json_schema(generator)
+                }
             }
         }
     };
@@ -557,5 +591,46 @@ macro_rules! app_name {
             );
             $crate::AppName::__checked($name)
         }
+    };
+}
+
+/// Emit `$($item)*` when `ouro-config` is built with feature `schema`, or nothing otherwise.
+///
+/// Evaluated against `ouro-config`'s own features so downstream crates using [`section!`] or
+/// [`section_type!`] never need a direct `schemars` dependency.
+#[cfg(feature = "schema")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __if_schema {
+    ($($item:tt)*) => {
+        $($item)*
+    };
+}
+
+/// Emit nothing when `ouro-config` is built without feature `schema`.
+#[cfg(not(feature = "schema"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __if_schema {
+    ($($item:tt)*) => {};
+}
+
+/// Emit the first branch when `ouro-config` is built with feature `schema`, else the second.
+#[cfg(feature = "schema")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __if_schema_else {
+    ([ $($yes:tt)* ] [ $($no:tt)* ]) => {
+        $($yes)*
+    };
+}
+
+/// Emit the second branch when `ouro-config` is built without feature `schema`.
+#[cfg(not(feature = "schema"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __if_schema_else {
+    ([ $($yes:tt)* ] [ $($no:tt)* ]) => {
+        $($no)*
     };
 }
