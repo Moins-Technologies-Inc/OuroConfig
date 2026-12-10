@@ -18,7 +18,7 @@ use toml_edit::{Array, ArrayOfTables, InlineTable, Item, Table, TableLike, Value
 use crate::error::{ConfigError, DecodeErrorKind};
 use crate::key::{KeyPath, Layer, Reload, Source, UiHint};
 use crate::section::AppName;
-use crate::store::{Trust, WritableLayer};
+use crate::store::{ConflictPolicy, Trust, WritableLayer, WriteMode};
 use crate::types::{EnumMap, KeyEnum};
 
 /// Redacted placeholder emitted for sensitive values and redacted diagnostics.
@@ -339,6 +339,8 @@ impl_non_secret!(
     Trust,
     UiHint,
     WritableLayer,
+    ConflictPolicy,
+    WriteMode,
     DecodeErrorKind,
 );
 

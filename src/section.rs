@@ -252,6 +252,12 @@ impl Registry {
         &self.sections
     }
 
+    pub(crate) fn clone_internal(&self) -> Self {
+        Self {
+            sections: self.sections.clone(),
+        }
+    }
+
     pub(crate) fn find(&self, namespace: &str) -> Option<&SectionInfo> {
         self.sections.iter().find(|s| s.namespace == namespace)
     }

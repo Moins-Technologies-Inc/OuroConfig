@@ -2,6 +2,10 @@
 //! typed [`Store::get`], [`Store::explain`] provenance, [`Store::list`] and confirmed
 //! [`Store::repair`].
 
+mod apply;
+mod apply_edit;
+mod apply_validate;
+mod backup;
 pub(crate) mod dirs;
 pub(crate) mod layers;
 mod merge;
@@ -30,6 +34,7 @@ use crate::trust::SystemRoot;
 use layers::{LayerFile, defaults_input, display_item};
 use merge::{Prov, item_at};
 
+pub use apply::{ConflictPolicy, Edit, EditOp, WriteMode, WriteOutcome};
 pub use dirs::ConfigDirs;
 
 /// Open mode (R9).
@@ -198,6 +203,8 @@ pub struct Store {
     known_keys: BTreeSet<KeyPath>,
     display_keys: BTreeMap<KeyPath, KeyPath>,
     files: Vec<LayerFile>,
+    dirs: Option<ConfigDirs>,
+    registry: Registry,
 }
 
 impl Store {
@@ -245,6 +252,10 @@ impl Store {
         let defaults_layer = defaults_input(registry)?;
         let defaults = merge::merge(std::slice::from_ref(&defaults_layer), &BTreeSet::new()).table;
         let mut inputs = vec![defaults_layer];
+        let dirs_clone = match &opts.mode {
+            Mode::User(dirs) => Some(dirs.clone()),
+            Mode::System(_) => None,
+        };
         let (mut files, strict) = match &opts.mode {
             Mode::User(dirs) => {
                 let found = user::collect(
@@ -322,6 +333,8 @@ impl Store {
             known_keys,
             display_keys,
             files,
+            dirs: dirs_clone,
+            registry: registry.clone_internal(),
         };
         Ok((store, warnings))
     }
@@ -513,6 +526,35 @@ impl Store {
         confirm: impl FnOnce(&RepairPlan) -> bool,
     ) -> Result<RepairOutcome, ConfigError> {
         repair::repair(fs, self.trust, &self.files, layer, confirm)
+    }
+
+    /// Apply format-preserving edits atomically with the real filesystem; see
+    /// [`Store::apply_with`].
+    pub fn apply(
+        &mut self,
+        layer: WritableLayer,
+        edits: &[Edit<'_>],
+        mode: WriteMode,
+        conflict: ConflictPolicy,
+    ) -> Result<WriteOutcome, ConfigError> {
+        self.apply_with(&RealFs, layer, edits, mode, conflict)
+    }
+
+    /// Apply format-preserving edits to `layer` atomically through [`crate::fs`] with
+    /// fingerprint CAS concurrency and automatic backups (CORE-003 Slice 3).
+    ///
+    /// Refuses writes in [`Trust::System`] ([`ConfigError::ReadOnlyTrust`]), when the target
+    /// writable directory is unavailable ([`ConfigError::NoWritableDir`]), on symlinked targets,
+    /// and on files containing newer-than-binary namespaces ([`ConfigError::NewerVersion`]).
+    pub fn apply_with<F: FsOps>(
+        &mut self,
+        fs: &F,
+        layer: WritableLayer,
+        edits: &[Edit<'_>],
+        mode: WriteMode,
+        conflict: ConflictPolicy,
+    ) -> Result<WriteOutcome, ConfigError> {
+        apply::apply(self, fs, layer, edits, mode, conflict)
     }
 
     /// Look up the [`SectionInfo`] of a registered namespace (feature `schema`).

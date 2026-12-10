@@ -43,6 +43,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"], op
 # fixture roots. `default-features = false` keeps `--no-default-features` and `-F fs` test
 # builds free of `store` (review N2); the store's test targets declare it below.
 ouro-config = { path = ".", default-features = false, features = ["fixture-root"] }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 
 # Test targets of the layered store; the `fs` targets need only `fs` (implied by the
@@ -105,6 +106,22 @@ required-features = ["store"]
 
 [[test]]
 name = "slice2b_versions"
+required-features = ["store"]
+
+[[test]]
+name = "slice3_golden"
+required-features = ["store"]
+
+[[test]]
+name = "slice3_apply"
+required-features = ["store"]
+
+[[test]]
+name = "slice3_concurrency"
+required-features = ["store"]
+
+[[test]]
+name = "slice3_proptest"
 required-features = ["store"]
 
 [[test]]

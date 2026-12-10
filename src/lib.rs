@@ -85,6 +85,8 @@ pub mod toml;
 mod trust;
 #[cfg(feature = "store")]
 mod types;
+#[cfg(feature = "store")]
+mod warning;
 
 #[cfg(feature = "store")]
 pub use builtin::{ConfigSection, LayersConfig};
@@ -105,7 +107,10 @@ pub use secret::{NonSecret, SecretRef};
 #[cfg(feature = "store")]
 pub use section::{AppName, Registry, RegistryBuilder, Section};
 #[cfg(feature = "store")]
-pub use store::{ConfigDirs, OpenOptions, RepairOutcome, RepairPlan, Store, Trust, WritableLayer};
+pub use store::{
+    ConfigDirs, ConflictPolicy, Edit, EditOp, OpenOptions, RepairOutcome, RepairPlan, Store, Trust,
+    WritableLayer, WriteMode, WriteOutcome,
+};
 #[cfg(feature = "store")]
 pub use toml::{Located, TomlFileError};
 #[cfg(feature = "store")]
