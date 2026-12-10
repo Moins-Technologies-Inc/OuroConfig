@@ -20,6 +20,11 @@ use ouro_config::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(ouro_config::__private::schemars::JsonSchema),
+    schemars(crate = "ouro_config::__private::schemars")
+)]
 struct PlainCustom(String);
 ouro_config::non_secret_type!(PlainCustom);
 
